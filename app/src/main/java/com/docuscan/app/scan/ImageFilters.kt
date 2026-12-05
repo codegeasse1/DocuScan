@@ -16,6 +16,7 @@ val FILTERS = listOf(
     FilterOption("cleantext", "Clean Text"),
     FilterOption("magic", "Magic"),
     FilterOption("bw", "B&W"),
+    FilterOption("grayscan", "Gray Scan"),
     FilterOption("gray", "Gray"),
     FilterOption("sepia", "Sepia"),
     FilterOption("polaroid", "Polaroid"),
@@ -173,6 +174,9 @@ private fun baseMatrix(id: String): ColorMatrix? = when (id) {
 
 fun applyFilter(src: Bitmap, filterId: String, brightness: Float, contrast: Float): Bitmap {
     if (filterId == "bw") {
+        if (Cleanup.ensureLoaded()) {
+            return Cleanup.apply(src, "bw", brightness, contrast)
+        }
         val pre = applyMatrixToBitmap(src, baseMatrix("gray"), brightness, contrast)
         val b = binarize(pre)
         if (pre !== src) pre.recycle()
@@ -184,8 +188,15 @@ fun applyFilter(src: Bitmap, filterId: String, brightness: Float, contrast: Floa
         if (out !== sharp && out !== src) sharp.recycle()
         return out
     }
-    if (filterId == "natural" || filterId == "enhanced" || filterId == "cleantext") {
-        return Cleanup.apply(src, filterId)
+    if (filterId == "natural" || filterId == "enhanced" || filterId == "cleantext" ||
+        filterId == "magic" || filterId == "grayscan"
+    ) {
+        if (Cleanup.ensureLoaded()) {
+            return Cleanup.apply(src, filterId, brightness, contrast)
+        }
+        if (filterId == "grayscan") {
+            return applyMatrixToBitmap(src, baseMatrix("gray"), brightness, contrast)
+        }
     }
     return applyMatrixToBitmap(src, baseMatrix(filterId), brightness, contrast)
 }

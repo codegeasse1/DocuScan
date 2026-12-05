@@ -11,7 +11,7 @@ import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
-import org.opencv.imgproc.CLAHE
+import org.opencv.core.TermCriteria
 import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -48,210 +48,619 @@ object Cleanup {
     }
 
     /**
-     * Applies a MakeACopy document-cleanup preset.
-     * [mode] is one of "natural", "enhanced", "cleantext".
+     * Applies a professional document-scanner cleanup preset.
+     * [mode] is one of "natural", "enhanced", "cleantext", "magic", "bw", "grayscan".
+     * User [brightness] (-1..1) and [contrast] (0.5..1.6) are honored consistently.
      * Returns a new bitmap, or [src] unchanged on failure.
      */
-    fun apply(src: Bitmap, mode: String): Bitmap {
+    fun apply(
+        src: Bitmap,
+        mode: String,
+        brightness: Float = 0f,
+        contrast: Float = 1f
+    ): Bitmap {
+        if (src.width < 8 || src.height < 8) return src
         if (!ensureLoaded()) return src
+        val argb = if (src.config == Bitmap.Config.ARGB_8888) src else src.copy(Bitmap.Config.ARGB_8888, false)
         return try {
-            when (mode) {
-                "natural" -> applyNatural(src)
-                "enhanced" -> applyHighPassColor(src, true) ?: src
-                "cleantext" -> applyCleanTextColor(src) ?: src
-                else -> src
+            val out = when (mode) {
+                "natural" -> applyDocumentScan(argb, ScanStyle.NATURAL, brightness, contrast)
+                "enhanced" -> applyDocumentScan(argb, ScanStyle.ENHANCED, brightness, contrast)
+                "cleantext" -> applyDocumentScan(argb, ScanStyle.CLEAN_TEXT, brightness, contrast)
+                "magic" -> applyDocumentScan(argb, ScanStyle.MAGIC_COLOR, brightness, contrast)
+                "grayscan" -> applyGrayScan(argb, brightness, contrast)
+                "bw" -> applySauvolaBw(argb, brightness, contrast)
+                else -> null
             }
-        } catch (e: Throwable) {
+            out ?: src
+        } catch (_: Throwable) {
             src
+        } finally {
+            if (argb !== src) runCatching { argb.recycle() }
         }
     }
 
+    private enum class ScanStyle { NATURAL, ENHANCED, CLEAN_TEXT, MAGIC_COLOR }
+
     // ---------------------------------------------------------------- cleanup
 
-    private fun applyNatural(src: Bitmap): Bitmap {
+    /**
+     * Office-scanner grade document pipeline:
+     * 1. Multi-scale morphological illumination surface estimation (removes shadows,
+     *    folds, and uneven lighting without dark halos around bold text).
+     * 2. Illumination normalization blended according to preset strength.
+     * 3. Paper white-balance & background chroma suppression (makes paper uniform white
+     *    while preserving stamps, signatures, highlighters, and embedded photos).
+     * 4. Adaptive black/white tone curve LUT + detail coring (denoises flat paper while
+     *    sharpening small text strokes).
+     */
+    private fun applyDocumentScan(
+        src: Bitmap,
+        style: ScanStyle,
+        brightness: Float,
+        contrast: Float
+    ): Bitmap? {
         val rgba = Mat()
         val bgr = Mat()
         val lab = Mat()
+        val channels = mutableListOf<Mat>()
+        val lOrig = Mat()
+        val lNorm = Mat()
+        val lWork = Mat()
+        val bg = Mat()
+        val lCored = Mat()
+        val lutMat = Mat(1, 256, CvType.CV_8UC1)
+        val outRgba = Mat()
+
         try {
             Utils.bitmapToMat(src, rgba)
             Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
             Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
-            val channels = mutableListOf<Mat>()
             Core.split(lab, channels)
-            val clahe: CLAHE = Imgproc.createCLAHE(1.4, Size(8.0, 8.0))
-            clahe.apply(channels[0], channels[0])
-            clahe.collectGarbage()
-            Core.merge(channels, lab)
-            channels.forEach { it.release() }
-            Imgproc.cvtColor(lab, bgr, Imgproc.COLOR_Lab2BGR)
-            sharpen(bgr, 1.15)
-            Imgproc.cvtColor(bgr, rgba, Imgproc.COLOR_BGR2RGBA)
-            return matToBitmap(rgba) ?: src
-        } finally {
-            rgba.release(); bgr.release(); lab.release()
-        }
-    }
+            if (channels.size < 3) return null
 
-    private fun applyHighPassColor(src: Bitmap, applyClahe: Boolean): Bitmap? {
-        val rgba = Mat()
-        val rgb = Mat()
-        val lab = Mat()
-        val labOut = Mat()
-        val rgbOut = Mat()
-        val rgbaOut = Mat()
-        try {
-            Utils.bitmapToMat(src, rgba)
-            Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
-            Imgproc.cvtColor(rgb, lab, Imgproc.COLOR_RGB2Lab)
-            if (applyClahe) {
-                val channels = mutableListOf<Mat>()
-                Core.split(lab, channels)
-                val lNorm = Mat()
-                backgroundDivideGray(channels[0], lNorm, KERNEL_FRACTION_BW)
-                val clahe: CLAHE = Imgproc.createCLAHE(1.5, Size(8.0, 8.0))
-                clahe.apply(lNorm, lNorm)
-                clahe.collectGarbage()
-                channels[0].release()
-                channels[0] = lNorm
-                Core.merge(channels, labOut)
-                channels.forEach { c -> if (c !== lNorm) c.release() }
-                lNorm.release()
-            } else {
-                backgroundDivideLab(lab, labOut, KERNEL_FRACTION_BW)
+            channels[0].copyTo(lOrig)
+
+            // 1. Estimate smooth paper illumination surface via downscaled morphological closing.
+            estimatePaperBackground(lOrig, bg)
+            divideByBackground(lOrig, bg, lNorm)
+
+            // 2. Blend normalized luminance with original luminance based on style.
+            val normWeight = when (style) {
+                ScanStyle.NATURAL -> 0.70
+                ScanStyle.ENHANCED -> 0.92
+                ScanStyle.CLEAN_TEXT -> 1.0
+                ScanStyle.MAGIC_COLOR -> 0.88
             }
-            Imgproc.cvtColor(labOut, rgbOut, Imgproc.COLOR_Lab2RGB)
-            Imgproc.cvtColor(rgbOut, rgbaOut, Imgproc.COLOR_RGB2RGBA)
-            return matToBitmap(rgbaOut)
-        } finally {
-            rgba.release(); rgb.release(); lab.release(); labOut.release()
-            rgbOut.release(); rgbaOut.release()
-        }
-    }
+            if (normWeight >= 0.999) {
+                lNorm.copyTo(lWork)
+            } else {
+                Core.addWeighted(lNorm, normWeight, lOrig, 1.0 - normWeight, 0.0, lWork)
+            }
 
-    private fun applyCleanTextColor(src: Bitmap): Bitmap? {
-        val luminance = prepareForOcr(src) ?: return null
-        val colorRgba = Mat()
-        val colorBgr = Mat()
-        val lab = Mat()
-        val cleanRgba = Mat()
-        val cleanGray = Mat()
-        val outRgba = Mat()
-        try {
-            Utils.bitmapToMat(src, colorRgba)
-            Utils.bitmapToMat(luminance, cleanRgba)
-            Imgproc.cvtColor(colorRgba, colorBgr, Imgproc.COLOR_RGBA2BGR)
-            Imgproc.cvtColor(colorBgr, lab, Imgproc.COLOR_BGR2Lab)
-            Imgproc.cvtColor(cleanRgba, cleanGray, Imgproc.COLOR_RGBA2GRAY)
-            val channels = mutableListOf<Mat>()
-            Core.split(lab, channels)
-            cleanGray.copyTo(channels[0])
+            // 3. Measure paper white-point & ink black-point on normalized luminance.
+            val (inkPt, paperPt) = estimateToneAnchors(lWork)
+
+            // 4. Neutralize ambient lighting tint on paper while keeping stamps/photos vivid.
+            neutralizePaperChroma(
+                lNorm = lWork,
+                aChan = channels[1],
+                bChan = channels[2],
+                style = style
+            )
+
+            // 5. Detail coring: suppress flat paper grain, sharpen crisp text edges.
+            val (noiseThresh, edgeBoost) = when (style) {
+                ScanStyle.NATURAL -> 4.0 to 1.28
+                ScanStyle.ENHANCED -> 5.0 to 1.42
+                ScanStyle.CLEAN_TEXT -> 6.5 to 1.58
+                ScanStyle.MAGIC_COLOR -> 4.5 to 1.45
+            }
+            applyDetailCoring(lWork, lCored, noiseThresh, edgeBoost)
+
+            // 6. Build and apply smooth scanner tone curve LUT (includes user brightness/contrast).
+            val lut = buildScannerLut(
+                inkPt = inkPt,
+                paperPt = paperPt,
+                style = style,
+                brightness = brightness,
+                contrast = contrast
+            )
+            lutMat.put(0, 0, lut)
+            Core.LUT(lCored, lutMat, channels[0])
+
+            // Slight saturation boost for Magic Color so highlights/stamps/charts pop cleanly.
+            if (style == ScanStyle.MAGIC_COLOR || style == ScanStyle.ENHANCED) {
+                val satGain = if (style == ScanStyle.MAGIC_COLOR) 1.24 else 1.08
+                scaleChroma(channels[1], satGain)
+                scaleChroma(channels[2], satGain)
+            }
+
             Core.merge(channels, lab)
-            channels.forEach { it.release() }
-            Imgproc.cvtColor(lab, colorBgr, Imgproc.COLOR_Lab2BGR)
-            Imgproc.cvtColor(colorBgr, outRgba, Imgproc.COLOR_BGR2RGBA)
+            Imgproc.cvtColor(lab, bgr, Imgproc.COLOR_Lab2BGR)
+            Imgproc.cvtColor(bgr, outRgba, Imgproc.COLOR_BGR2RGBA)
             return matToBitmap(outRgba)
         } finally {
-            if (luminance !== src) runCatching { luminance.recycle() }
-            colorRgba.release(); colorBgr.release(); lab.release()
-            cleanRgba.release(); cleanGray.release(); outRgba.release()
+            channels.forEach { it.release() }
+            rgba.release(); bgr.release(); lab.release()
+            lOrig.release(); lNorm.release(); lWork.release(); bg.release()
+            lCored.release(); lutMat.release(); outRgba.release()
         }
     }
 
-    /** Grayscale OCR-preprocessing path of MakeACopy's prepareForOCR(binaryOutput=false). */
-    fun prepareForOcr(src: Bitmap): Bitmap? {
+    /** Clean, illumination-normalized grayscale scanner output (no sepia/color cast). */
+    private fun applyGrayScan(src: Bitmap, brightness: Float, contrast: Float): Bitmap? {
         val rgba = Mat()
         val gray = Mat()
-        val work = Mat()
+        val bg = Mat()
+        val norm = Mat()
+        val cored = Mat()
+        val finalGray = Mat()
+        val lutMat = Mat(1, 256, CvType.CV_8UC1)
+        val outRgba = Mat()
         try {
             Utils.bitmapToMat(src, rgba)
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-            val mean = Core.mean(gray).`val`[0]
-            if (mean < 128.0) {
-                Core.bitwise_not(gray, gray)
-            }
-            backgroundDivideGray(gray, work, KERNEL_FRACTION_OCR)
-            Imgproc.medianBlur(work, work, 3)
-            val clahe: CLAHE = Imgproc.createCLAHE(1.2, Size(8.0, 8.0))
-            clahe.apply(work, work)
-            clahe.collectGarbage()
-            val blurred = Mat()
-            Imgproc.GaussianBlur(work, blurred, Size(0.0, 0.0), 1.0)
-            Core.addWeighted(work, 1.5, blurred, -0.5, 0.0, work)
-            blurred.release()
-            ensureMinTextScale(work, 1800.0, 2.0)
-            if (work.cols() != src.width || work.rows() != src.height) {
-                val resized = Mat()
-                Imgproc.resize(work, resized, Size(src.width.toDouble(), src.height.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                work.release()
-                return matToBitmap(resized)
-            }
-            return matToBitmap(work)
+            estimatePaperBackground(gray, bg)
+            divideByBackground(gray, bg, norm)
+            val (inkPt, paperPt) = estimateToneAnchors(norm)
+            applyDetailCoring(norm, cored, noiseThresh = 5.5, edgeBoost = 1.48)
+            val lut = buildScannerLut(
+                inkPt = inkPt,
+                paperPt = paperPt,
+                style = ScanStyle.CLEAN_TEXT,
+                brightness = brightness,
+                contrast = contrast
+            )
+            lutMat.put(0, 0, lut)
+            Core.LUT(cored, lutMat, finalGray)
+            Imgproc.cvtColor(finalGray, outRgba, Imgproc.COLOR_GRAY2RGBA)
+            return matToBitmap(outRgba)
         } finally {
-            rgba.release(); gray.release(); work.release()
+            rgba.release(); gray.release(); bg.release(); norm.release()
+            cored.release(); finalGray.release(); lutMat.release(); outRgba.release()
         }
     }
 
-    private fun backgroundDivideGray(gray: Mat, dst: Mat, kernelFraction: Double, minKernel: Int = 15) {
-        var k = max(max(3, minKernel), (min(gray.width(), gray.height()) * kernelFraction).toInt())
-        if (k % 2 == 0) k++
+    /**
+     * Illumination-normalized Sauvola adaptive local thresholding for B&W scans.
+     * Eliminates shadows and uneven lighting so text stays crisp black on pure white paper
+     * even across dark shadows, folds, or faint ink.
+     */
+    private fun applySauvolaBw(src: Bitmap, brightness: Float, contrast: Float): Bitmap? {
+        val rgba = Mat()
+        val gray = Mat()
         val bg = Mat()
+        val norm = Mat()
+        val cored = Mat()
+        val normF = Mat()
+        val sqF = Mat()
+        val mean = Mat()
+        val meanSq = Mat()
+        val varMat = Mat()
+        val stdMat = Mat()
+        val thresh = Mat()
+        val bw = Mat()
+        val outRgba = Mat()
+
+        try {
+            Utils.bitmapToMat(src, rgba)
+            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+
+            // 1. Flatten uneven lighting and shadows first.
+            estimatePaperBackground(gray, bg)
+            divideByBackground(gray, bg, norm)
+            applyDetailCoring(norm, cored, noiseThresh = 5.0, edgeBoost = 1.45)
+
+            // 2. Sauvola local threshold via integral/box filters:
+            //    T(x,y) = m(x,y) * (1 + k * (s(x,y)/128 - 1))
+            cored.convertTo(normF, CvType.CV_32F)
+            Core.multiply(normF, normF, sqF)
+
+            var win = max(15, min(cored.cols(), cored.rows()) / 24)
+            if (win % 2 == 0) win++
+            val kSize = Size(win.toDouble(), win.toDouble())
+            Imgproc.boxFilter(normF, mean, CvType.CV_32F, kSize, Point(-1.0, -1.0), true, Core.BORDER_REPLICATE)
+            Imgproc.boxFilter(sqF, meanSq, CvType.CV_32F, kSize, Point(-1.0, -1.0), true, Core.BORDER_REPLICATE)
+
+            val mean2 = Mat()
+            try {
+                Core.multiply(mean, mean, mean2)
+                Core.subtract(meanSq, mean2, varMat)
+                Core.max(varMat, Scalar(0.0), varMat)
+                Core.sqrt(varMat, stdMat)
+            } finally {
+                mean2.release()
+            }
+
+            // Map user brightness (-1..1) & contrast (0.5..1.6) to Sauvola sensitivity.
+            // Lower k -> darker/thicker ink; higher brightness -> higher threshold -> cleaner white.
+            val kVal = (0.20 - brightness * 0.14) / contrast.coerceIn(0.6f, 1.6f)
+            val kSafe = kVal.coerceIn(0.04, 0.45)
+            val bias = (brightness * 14.0)
+
+            // thresh = mean * (1 + kSafe * (std/128 - 1)) + bias
+            val factor = Mat()
+            try {
+                stdMat.convertTo(factor, CvType.CV_32F, kSafe / 128.0, 1.0 - kSafe)
+                Core.multiply(mean, factor, thresh)
+                if (abs(bias) > 0.01) {
+                    Core.add(thresh, Scalar(bias), thresh)
+                }
+            } finally {
+                factor.release()
+            }
+
+            // Prevent speckles in empty white regions where local std is tiny and brightness is high:
+            // cap threshold at <= 218 unless local mean itself is dark.
+            val cap = Mat()
+            try {
+                Core.min(thresh, Scalar(218.0 - brightness * 10.0), cap)
+                // If local area is genuinely dark (bold fill / dark patch), allow standard threshold
+                // by blending with a minimum contrast floor of 175.
+                val darkMask = Mat()
+                Imgproc.threshold(mean, darkMask, 145.0, 1.0, Imgproc.THRESH_BINARY_INV)
+                Core.multiply(thresh, darkMask, thresh)
+                val lightMask = Mat()
+                val ones = Mat.ones(darkMask.size(), CvType.CV_32F)
+                Core.subtract(ones, darkMask, lightMask)
+                ones.release()
+                Core.multiply(cap, lightMask, cap)
+                Core.add(thresh, cap, thresh)
+                darkMask.release()
+                lightMask.release()
+            } finally {
+                cap.release()
+            }
+
+            Core.compare(normF, thresh, bw, Core.CMP_GT)
+            Imgproc.cvtColor(bw, outRgba, Imgproc.COLOR_GRAY2RGBA)
+            return matToBitmap(outRgba)
+        } finally {
+            rgba.release(); gray.release(); bg.release(); norm.release(); cored.release()
+            normF.release(); sqF.release(); mean.release(); meanSq.release()
+            varMat.release(); stdMat.release(); thresh.release(); bw.release(); outRgba.release()
+        }
+    }
+
+    /**
+     * Estimates the smooth paper illumination field by downscaling, applying morphological
+     * closing (erasing text strokes without dragging down around dark headings), smoothing
+     * with Gaussian blur, and upscaling cleanly.
+     */
+    private fun estimatePaperBackground(gray: Mat, dstBg: Mat) {
+        val w = gray.cols()
+        val h = gray.rows()
+        val maxDim = max(w, h)
+        val targetMax = 480.0
+        val scale = if (maxDim > targetMax) targetMax / maxDim else 1.0
+        val sw = max(16, (w * scale).toInt())
+        val sh = max(16, (h * scale).toInt())
+
+        val small = Mat()
+        val closed = Mat()
+        val blurred = Mat()
+        try {
+            if (scale < 1.0) {
+                Imgproc.resize(gray, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            } else {
+                gray.copyTo(small)
+            }
+
+            val minS = min(sw, sh)
+            var kMorph = max(9, (minS * 0.045).toInt())
+            if (kMorph % 2 == 0) kMorph++
+            val kernel = Imgproc.getStructuringElement(
+                Imgproc.MORPH_ELLIPSE,
+                Size(kMorph.toDouble(), kMorph.toDouble())
+            )
+            try {
+                Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Imgproc.morphologyDefaultBorderValue())
+            } finally {
+                kernel.release()
+            }
+
+            var kBlur = max(15, (minS * 0.07).toInt())
+            if (kBlur % 2 == 0) kBlur++
+            Imgproc.GaussianBlur(closed, blurred, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0, 0.0, Core.BORDER_REPLICATE)
+
+            if (sw != w || sh != h) {
+                Imgproc.resize(blurred, dstBg, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } else {
+                blurred.copyTo(dstBg)
+            }
+        } finally {
+            small.release(); closed.release(); blurred.release()
+        }
+    }
+
+    private fun divideByBackground(gray: Mat, bg: Mat, dst: Mat) {
         val gf = Mat()
         val bgf = Mat()
         val norm = Mat()
         try {
-            Imgproc.GaussianBlur(gray, bg, Size(k.toDouble(), k.toDouble()), 0.0)
             gray.convertTo(gf, CvType.CV_32F)
             bg.convertTo(bgf, CvType.CV_32F)
-            Core.max(bgf, Scalar(1.0), bgf)
-            Core.divide(gf, bgf, norm)
-            Core.multiply(norm, Scalar(255.0), norm)
+            Core.max(bgf, Scalar(16.0), bgf)
+            Core.divide(gf, bgf, norm, 248.0)
             norm.convertTo(dst, CvType.CV_8U)
         } finally {
-            bg.release(); gf.release(); bgf.release(); norm.release()
+            gf.release(); bgf.release(); norm.release()
         }
     }
 
-    private fun backgroundDivideLab(lab: Mat, dst: Mat, kernelFraction: Double) {
-        val channels = mutableListOf<Mat>()
-        val lNorm = Mat()
+    /**
+     * Estimates (inkBlackPoint, paperWhitePoint) from a strided sample of normalized luminance.
+     */
+    private fun estimateToneAnchors(lMat: Mat): Pair<Double, Double> {
+        val w = lMat.cols()
+        val h = lMat.rows()
+        val small = Mat()
         try {
-            Core.split(lab, channels)
-            if (channels.size < 3) {
-                lab.copyTo(dst)
-                return
+            val scale = min(1.0, 320.0 / max(w, h))
+            val sw = max(8, (w * scale).toInt())
+            val sh = max(8, (h * scale).toInt())
+            if (scale < 1.0) {
+                Imgproc.resize(lMat, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            } else {
+                lMat.copyTo(small)
             }
-            backgroundDivideGray(channels[0], lNorm, kernelFraction)
-            channels[0].release()
-            channels[0] = lNorm
-            Core.merge(channels, dst)
+            val total = small.rows() * small.cols()
+            val buf = ByteArray(total)
+            small.get(0, 0, buf)
+            val hist = IntArray(256)
+            for (b in buf) hist[b.toInt() and 0xFF]++
+
+            fun percentile(frac: Double): Int {
+                val target = (total * frac).toInt().coerceIn(0, total - 1)
+                var acc = 0
+                for (i in 0 until 256) {
+                    acc += hist[i]
+                    if (acc >= target) return i
+                }
+                return 255
+            }
+
+            val p2 = percentile(0.015).toDouble()
+            val p15 = percentile(0.15).toDouble()
+            val p85 = percentile(0.85).toDouble()
+            // Guard against nearly-blank pages where p2 is already light paper.
+            val inkPt = if (p15 > 185.0) min(p2, 55.0) else p2.coerceIn(8.0, 115.0)
+            val paperPt = p85.coerceIn(max(inkPt + 55.0, 195.0), 252.0)
+            return inkPt to paperPt
         } finally {
-            channels.forEach { c -> if (c !== lNorm) c.release() }
-            lNorm.release()
+            small.release()
         }
     }
 
-    private fun sharpen(mat: Mat, amount: Double) {
-        val blurred = Mat()
+    /**
+     * Builds a smooth 256-byte tone-curve LUT:
+     * - Gently deepens text ink below midtones
+     * - Smoothly lifts near-white paper values to pure uniform white (255)
+     * - Applies user [brightness] (-1..1) and [contrast] (0.5..1.6)
+     */
+    private fun buildScannerLut(
+        inkPt: Double,
+        paperPt: Double,
+        style: ScanStyle,
+        brightness: Float,
+        contrast: Float
+    ): ByteArray {
+        val lut = ByteArray(256)
+        val whiteCutoff = when (style) {
+            ScanStyle.NATURAL -> 0.94
+            ScanStyle.ENHANCED -> 0.90
+            ScanStyle.CLEAN_TEXT -> 0.85
+            ScanStyle.MAGIC_COLOR -> 0.91
+        }
+        val blackFloor = when (style) {
+            ScanStyle.NATURAL -> 0.03
+            ScanStyle.ENHANCED -> 0.05
+            ScanStyle.CLEAN_TEXT -> 0.08
+            ScanStyle.MAGIC_COLOR -> 0.04
+        }
+        val gamma = when (style) {
+            ScanStyle.NATURAL -> 1.06
+            ScanStyle.ENHANCED -> 1.15
+            ScanStyle.CLEAN_TEXT -> 1.26
+            ScanStyle.MAGIC_COLOR -> 1.14
+        }
+
+        val effectivePaper = (paperPt - brightness * 28.0).coerceIn(inkPt + 40.0, 255.0)
+        val effectiveInk = (inkPt - brightness * 18.0).coerceIn(0.0, effectivePaper - 35.0)
+        val span = max(1.0, effectivePaper - effectiveInk)
+
+        for (i in 0 until 256) {
+            var t = ((i - effectiveInk) / span).coerceIn(0.0, 1.0)
+            if (t >= whiteCutoff) {
+                t = 1.0
+            } else if (t <= blackFloor) {
+                t = 0.0
+            } else {
+                t = ((t - blackFloor) / (whiteCutoff - blackFloor)).coerceIn(0.0, 1.0)
+                // Asymmetric scanner curve: darken text strokes while preserving midtone gradation.
+                t = Math.pow(t, gamma)
+                // Smoothstep highlight roll-off so background transitions cleanly without harsh banding.
+                val s = t * t * (3.0 - 2.0 * t)
+                val blend = when (style) {
+                    ScanStyle.NATURAL -> 0.25
+                    ScanStyle.ENHANCED -> 0.45
+                    ScanStyle.CLEAN_TEXT -> 0.65
+                    ScanStyle.MAGIC_COLOR -> 0.40
+                }
+                t = t * (1.0 - blend) + s * blend
+            }
+
+            // Apply user contrast around 0.5 and subtle brightness lift.
+            var out = ((t - 0.5) * contrast.toDouble() + 0.5) * 255.0 + brightness * 20.0
+            out = out.coerceIn(0.0, 255.0)
+            lut[i] = out.toInt().toByte()
+        }
+        return lut
+    }
+
+    /**
+     * Suppresses ambient color casts on paper background while keeping colorful stamps,
+     * highlighters, pen ink, and embedded images intact.
+     */
+    private fun neutralizePaperChroma(
+        lNorm: Mat,
+        aChan: Mat,
+        bChan: Mat,
+        style: ScanStyle
+    ) {
+        // Sample median a/b of bright pixels (paper) to estimate ambient cast.
+        val w = lNorm.cols()
+        val h = lNorm.rows()
+        val scale = min(1.0, 240.0 / max(w, h))
+        val sw = max(8, (w * scale).toInt())
+        val sh = max(8, (h * scale).toInt())
+        val lSmall = Mat(); val aSmall = Mat(); val bSmall = Mat()
+        var castA = 0.0
+        var castB = 0.0
         try {
-            Imgproc.GaussianBlur(mat, blurred, Size(0.0, 0.0), 1.0)
-            Core.addWeighted(mat, amount, blurred, 1.0 - amount, 0.0, mat)
+            Imgproc.resize(lNorm, lSmall, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.resize(aChan, aSmall, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.resize(bChan, bSmall, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            val n = sw * sh
+            val lb = ByteArray(n); val ab = ByteArray(n); val bb = ByteArray(n)
+            lSmall.get(0, 0, lb); aSmall.get(0, 0, ab); bSmall.get(0, 0, bb)
+            var sumA = 0L; var sumB = 0L; var cnt = 0
+            for (i in 0 until n) {
+                val lv = lb[i].toInt() and 0xFF
+                val av = ab[i].toInt() and 0xFF
+                val bv = bb[i].toInt() and 0xFF
+                // Only neutral-ish bright pixels contribute to paper cast estimation.
+                if (lv >= 205 && abs(av - 128) < 28 && abs(bv - 128) < 28) {
+                    sumA += (av - 128)
+                    sumB += (bv - 128)
+                    cnt++
+                }
+            }
+            if (cnt >= 32) {
+                castA = (sumA.toDouble() / cnt).coerceIn(-18.0, 18.0)
+                castB = (sumB.toDouble() / cnt).coerceIn(-22.0, 22.0)
+            }
         } finally {
-            blurred.release()
+            lSmall.release(); aSmall.release(); bSmall.release()
+        }
+
+        val wbStrength = when (style) {
+            ScanStyle.NATURAL -> 0.72
+            ScanStyle.ENHANCED -> 0.88
+            ScanStyle.CLEAN_TEXT -> 0.95
+            ScanStyle.MAGIC_COLOR -> 0.85
+        }
+
+        val af = Mat(); val bf = Mat(); val lf = Mat()
+        val ca = Mat(); val cb = Mat(); val chromaSq = Mat()
+        val whiteMask = Mat(); val lowChromaMask = Mat(); val bgWeight = Mat()
+        try {
+            aChan.convertTo(af, CvType.CV_32F, 1.0, -128.0 - castA * wbStrength)
+            bChan.convertTo(bf, CvType.CV_32F, 1.0, -128.0 - castB * wbStrength)
+            lNorm.convertTo(lf, CvType.CV_32F)
+
+            // White paper weight: ramps 0 -> 1 between L = 205..238
+            val lThresh = when (style) {
+                ScanStyle.NATURAL -> 215.0
+                ScanStyle.ENHANCED -> 208.0
+                ScanStyle.CLEAN_TEXT -> 196.0
+                ScanStyle.MAGIC_COLOR -> 210.0
+            }
+            Core.subtract(lf, Scalar(lThresh), whiteMask)
+            Core.multiply(whiteMask, Scalar(1.0 / 32.0), whiteMask)
+            Core.max(whiteMask, Scalar(0.0), whiteMask)
+            Core.min(whiteMask, Scalar(1.0), whiteMask)
+
+            // Low-chroma weight: keeps saturated highlighters/stamps even on bright paper!
+            Core.multiply(af, af, ca)
+            Core.multiply(bf, bf, cb)
+            Core.add(ca, cb, chromaSq)
+            val maxChromaSq = when (style) {
+                ScanStyle.CLEAN_TEXT -> 28.0 * 28.0
+                else -> 18.0 * 18.0
+            }
+            // lowChroma = clamp(1 - chromaSq / maxChromaSq, 0, 1)
+            Core.multiply(chromaSq, Scalar(-1.0 / maxChromaSq), lowChromaMask)
+            Core.add(lowChromaMask, Scalar(1.0), lowChromaMask)
+            Core.max(lowChromaMask, Scalar(0.0), lowChromaMask)
+
+            Core.multiply(whiteMask, lowChromaMask, bgWeight)
+            // attenuate = 1 - bgWeight * suppressFactor
+            val suppressFactor = when (style) {
+                ScanStyle.NATURAL -> 0.78
+                ScanStyle.ENHANCED -> 0.92
+                ScanStyle.CLEAN_TEXT -> 1.0
+                ScanStyle.MAGIC_COLOR -> 0.90
+            }
+            Core.multiply(bgWeight, Scalar(-suppressFactor), bgWeight)
+            Core.add(bgWeight, Scalar(1.0), bgWeight)
+
+            Core.multiply(af, bgWeight, af)
+            Core.multiply(bf, bgWeight, bf)
+            af.convertTo(aChan, CvType.CV_8U, 1.0, 128.0)
+            bf.convertTo(bChan, CvType.CV_8U, 1.0, 128.0)
+        } finally {
+            af.release(); bf.release(); lf.release()
+            ca.release(); cb.release(); chromaSq.release()
+            whiteMask.release(); lowChromaMask.release(); bgWeight.release()
         }
     }
 
-    private fun ensureMinTextScale(singleChannel: Mat, minLongSide: Double, scaleMax: Double) {
-        val w = singleChannel.cols()
-        val h = singleChannel.rows()
-        val longSide = max(w, h).toDouble()
-        if (longSide >= minLongSide) return
-        val scale = min(scaleMax, minLongSide / longSide)
-        val nw = max(1, (w * scale).toInt())
-        val nh = max(1, (h * scale).toInt())
-        val scaled = Mat()
-        Imgproc.resize(singleChannel, scaled, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
-        scaled.copyTo(singleChannel)
-        scaled.release()
+    private fun scaleChroma(chan: Mat, gain: Double) {
+        val f = Mat()
+        try {
+            chan.convertTo(f, CvType.CV_32F, gain, 128.0 * (1.0 - gain))
+            f.convertTo(chan, CvType.CV_8U)
+        } finally {
+            f.release()
+        }
+    }
+
+    /**
+     * Detail-preserving coring + unsharp mask:
+     * Suppresses high-frequency sensor/paper noise below [noiseThresh] while boosting
+     * real text & line strokes above [noiseThresh] by [edgeBoost].
+     */
+    private fun applyDetailCoring(src: Mat, dst: Mat, noiseThresh: Double, edgeBoost: Double) {
+        val blur = Mat()
+        val srcF = Mat()
+        val blurF = Mat()
+        val detail = Mat()
+        val absDet = Mat()
+        val edgeWeight = Mat()
+        val outF = Mat()
+        try {
+            Imgproc.GaussianBlur(src, blur, Size(0.0, 0.0), 1.05, 1.05, Core.BORDER_REPLICATE)
+            src.convertTo(srcF, CvType.CV_32F)
+            blur.convertTo(blurF, CvType.CV_32F)
+            Core.subtract(srcF, blurF, detail)
+            Core.absdiff(srcF, blurF, absDet)
+
+            // Smooth gain ramp from 0.2 (noise) to edgeBoost (text stroke)
+            val span = max(2.0, noiseThresh)
+            Core.subtract(absDet, Scalar(noiseThresh * 0.4), edgeWeight)
+            Core.multiply(edgeWeight, Scalar(1.0 / span), edgeWeight)
+            Core.max(edgeWeight, Scalar(0.0), edgeWeight)
+            Core.min(edgeWeight, Scalar(1.0), edgeWeight)
+
+            // gain = 0.25 + edgeWeight * (edgeBoost - 0.25)
+            Core.multiply(edgeWeight, Scalar(edgeBoost - 0.25), edgeWeight)
+            Core.add(edgeWeight, Scalar(0.25), edgeWeight)
+
+            Core.multiply(detail, edgeWeight, detail)
+            Core.add(blurF, detail, outF)
+            outF.convertTo(dst, CvType.CV_8U)
+        } finally {
+            blur.release(); srcF.release(); blurF.release()
+            detail.release(); absDet.release(); edgeWeight.release(); outF.release()
+        }
+    }
+
+    /** Grayscale OCR-preprocessing path (illumination-normalized, crisp text). */
+    fun prepareForOcr(src: Bitmap): Bitmap? {
+        if (!ensureLoaded()) return null
+        return applyGrayScan(src, 0f, 1f)
     }
 
     private fun matToBitmap(m: Mat): Bitmap? {
@@ -259,24 +668,184 @@ object Cleanup {
             val out = Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(m, out)
             out
-        } catch (e: Throwable) {
+        } catch (_: Throwable) {
             null
+        }
+    }
+
+    // ------------------------------------------------------- warp & straighten
+
+    /**
+     * High-precision OpenCV perspective warp from [quad] ([TL, TR, BR, BL] in [src] pixels)
+     * into an upright [outW] x [outH] bitmap using INTER_CUBIC / INTER_AREA resampling.
+     */
+    fun warpPerspective(
+        src: Bitmap,
+        quad: List<PointF>,
+        outW: Int,
+        outH: Int
+    ): Bitmap? {
+        if (quad.size != 4 || outW < 2 || outH < 2) return null
+        if (!ensureLoaded()) return null
+        val argb = if (src.config == Bitmap.Config.ARGB_8888) src else src.copy(Bitmap.Config.ARGB_8888, false)
+        val rgba = Mat()
+        val dst = Mat()
+        val srcPts = MatOfPoint2f(
+            Point(quad[0].x.toDouble(), quad[0].y.toDouble()),
+            Point(quad[1].x.toDouble(), quad[1].y.toDouble()),
+            Point(quad[2].x.toDouble(), quad[2].y.toDouble()),
+            Point(quad[3].x.toDouble(), quad[3].y.toDouble())
+        )
+        val dstPts = MatOfPoint2f(
+            Point(0.0, 0.0),
+            Point((outW - 1).toDouble(), 0.0),
+            Point((outW - 1).toDouble(), (outH - 1).toDouble()),
+            Point(0.0, (outH - 1).toDouble())
+        )
+        var transform: Mat? = null
+        return try {
+            Utils.bitmapToMat(argb, rgba)
+            transform = Imgproc.getPerspectiveTransform(srcPts, dstPts)
+            val quadAreaPx = quadArea(
+                arrayOf(
+                    Point(quad[0].x.toDouble(), quad[0].y.toDouble()),
+                    Point(quad[1].x.toDouble(), quad[1].y.toDouble()),
+                    Point(quad[2].x.toDouble(), quad[2].y.toDouble()),
+                    Point(quad[3].x.toDouble(), quad[3].y.toDouble())
+                )
+            )
+            val targetAreaPx = outW.toDouble() * outH.toDouble()
+            val interp = if (targetAreaPx >= quadAreaPx * 0.65) Imgproc.INTER_CUBIC else Imgproc.INTER_LINEAR
+            Imgproc.warpPerspective(
+                rgba,
+                dst,
+                transform,
+                Size(outW.toDouble(), outH.toDouble()),
+                interp,
+                Core.BORDER_REPLICATE,
+                Scalar(255.0, 255.0, 255.0, 255.0)
+            )
+            matToBitmap(dst)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (argb !== src) runCatching { argb.recycle() }
+            rgba.release(); dst.release(); srcPts.release(); dstPts.release()
+            transform?.release()
+        }
+    }
+
+    /**
+     * Automatically straightens subtle residual tilt (up to ±6°) by measuring dominant
+     * near-horizontal text/line baselines. Returns [src] untouched if tilt is < 0.35°
+     * or no reliable baseline consensus exists.
+     */
+    fun autoStraighten(src: Bitmap): Bitmap {
+        if (src.width < 120 || src.height < 120 || !ensureLoaded()) return src
+        val scaled = BitmapUtil.fitMax(src, 900)
+        val rgbaS = Mat()
+        val gray = Mat()
+        val gradY = Mat()
+        val absY = Mat()
+        val bin = Mat()
+        val lines = Mat()
+        var skewDeg = 0.0
+        var confident = false
+
+        try {
+            Utils.bitmapToMat(scaled, rgbaS)
+            Imgproc.cvtColor(rgbaS, gray, Imgproc.COLOR_RGBA2GRAY)
+            Imgproc.GaussianBlur(gray, gray, Size(3.0, 3.0), 0.0)
+            // Horizontal text baselines have strong vertical gradient.
+            Imgproc.Sobel(gray, gradY, CvType.CV_16S, 0, 1, 3)
+            Core.convertScaleAbs(gradY, absY)
+            Imgproc.threshold(absY, bin, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+
+            val minLen = max(28.0, scaled.width * 0.09)
+            Imgproc.HoughLinesP(bin, lines, 1.0, Math.PI / 180.0, max(24, scaled.width / 16), minLen, max(10.0, scaled.width * 0.02))
+
+            val samples = mutableListOf<Pair<Double, Double>>() // (angleDeg, weight)
+            var totalLen = 0.0
+            for (i in 0 until lines.rows()) {
+                val v = lines.get(i, 0) ?: continue
+                var dx = v[2] - v[0]
+                var dy = v[3] - v[1]
+                if (dx < 0.0) { dx = -dx; dy = -dy }
+                val len = Math.hypot(dx, dy)
+                if (len < minLen) continue
+                val deg = Math.toDegrees(atan2(dy, dx))
+                if (abs(deg) <= 6.5) {
+                    samples += deg to len
+                    totalLen += len
+                }
+            }
+
+            if (samples.size >= 4 && totalLen >= scaled.width * 0.45) {
+                samples.sortBy { it.first }
+                var acc = 0.0
+                var medianDeg = 0.0
+                for ((deg, w) in samples) {
+                    acc += w
+                    if (acc >= totalLen * 0.5) {
+                        medianDeg = deg
+                        break
+                    }
+                }
+                var nearLen = 0.0
+                for ((deg, w) in samples) {
+                    if (abs(deg - medianDeg) <= 1.2) nearLen += w
+                }
+                if (nearLen >= totalLen * 0.55 && abs(medianDeg) in 0.35..6.0) {
+                    skewDeg = medianDeg
+                    confident = true
+                }
+            }
+        } catch (_: Throwable) {
+            confident = false
+        } finally {
+            if (scaled !== src) runCatching { scaled.recycle() }
+            rgbaS.release(); gray.release(); gradY.release(); absY.release(); bin.release(); lines.release()
+        }
+
+        if (!confident) return src
+
+        val argb = if (src.config == Bitmap.Config.ARGB_8888) src else src.copy(Bitmap.Config.ARGB_8888, false)
+        val rgba = Mat()
+        val dst = Mat()
+        var rotMat: Mat? = null
+        return try {
+            Utils.bitmapToMat(argb, rgba)
+            rotMat = Imgproc.getRotationMatrix2D(Point(src.width * 0.5, src.height * 0.5), skewDeg, 1.0)
+            Imgproc.warpAffine(
+                rgba,
+                dst,
+                rotMat,
+                rgba.size(),
+                Imgproc.INTER_CUBIC,
+                Core.BORDER_REPLICATE,
+                Scalar(255.0, 255.0, 255.0, 255.0)
+            )
+            matToBitmap(dst) ?: src
+        } catch (_: Throwable) {
+            src
+        } finally {
+            if (argb !== src) runCatching { argb.recycle() }
+            rgba.release(); dst.release(); rotMat?.release()
         }
     }
 
     // ------------------------------------------------------- corner detection
 
     /**
-     * Detects the four document corners using the MakeACopy OpenCV pipeline
-     * (adaptive edges, contours, Hough fallback). Returns corners in the
-     * original bitmap's coordinate space as [TL, TR, BR, BL], or null.
+     * Fast corner detection for live camera preview overlay (downscaled to 480px,
+     * skips expensive sub-pixel passes while staying reliable).
      */
-    fun detectCorners(src: Bitmap): List<PointF>? {
+    fun detectCornersFast(src: Bitmap): List<PointF>? {
         if (!ensureLoaded()) return null
         val w0 = src.width
         val h0 = src.height
-        val scaled = BitmapUtil.fitMax(src, DETECTION_MAX_EDGE)
-        val pts = detectCornersDetailed(scaled) ?: run {
+        val scaled = BitmapUtil.fitMax(src, 480)
+        val pts = detectCornersDetailed(scaled, refineEdges = false) ?: run {
             if (scaled !== src) scaled.recycle()
             return null
         }
@@ -286,56 +855,91 @@ object Cleanup {
         return pts.map { PointF(it.x * sx, it.y * sy) }
     }
 
-    private fun detectCornersDetailed(bitmap: Bitmap): List<PointF>? {
+    /**
+     * Detects the four document corners using multi-channel (Lab + text-suppressed gray)
+     * edge detection, contour + Hough line quad scoring, and sub-pixel edge-line
+     * intersection refinement. Returns [TL, TR, BR, BL] in [src] coordinates, or null.
+     */
+    fun detectCorners(src: Bitmap): List<PointF>? {
+        if (!ensureLoaded()) return null
+        val w0 = src.width
+        val h0 = src.height
+        val scaled = BitmapUtil.fitMax(src, DETECTION_MAX_EDGE)
+        val pts = detectCornersDetailed(scaled, refineEdges = true) ?: run {
+            if (scaled !== src) scaled.recycle()
+            return null
+        }
+        val sx = w0.toFloat() / scaled.width
+        val sy = h0.toFloat() / scaled.height
+        if (scaled !== src) scaled.recycle()
+        return pts.map { PointF(it.x * sx, it.y * sy) }
+    }
+
+    private fun detectCornersDetailed(bitmap: Bitmap, refineEdges: Boolean): List<PointF>? {
         val rgba = Mat()
+        val bgr = Mat()
+        val lab = Mat()
+        val labChannels = mutableListOf<Mat>()
         val gray = Mat()
+        val textSuppressed = Mat()
         val normalized = Mat()
+        val gradMag = Mat()
         val edges = Mat()
+        val edgesSuppressed = Mat()
         val edgesAlt = Mat()
+        val colorEdges = Mat()
         val threshold = Mat()
         val thresholdInv = Mat()
         val closed = Mat()
+        val binaryEdges = Mat()
+        val binaryEdgesInv = Mat()
 
         try {
             Utils.bitmapToMat(bitmap, rgba)
+            val imgW = rgba.width()
+            val imgH = rgba.height()
+            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
+            Core.split(lab, labChannels)
+
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
             Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
             Core.normalize(gray, normalized, 0.0, 255.0, Core.NORM_MINMAX)
 
+            // Suppress interior dark text strokes via morphological closing so page contours
+            // stay unbroken even when text or tables sit close to the margins.
+            val textK = max(7, min(imgW, imgH) / 65).let { if (it % 2 == 0) it + 1 else it }
+            val textKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(textK.toDouble(), textK.toDouble()))
+            Imgproc.morphologyEx(normalized, textSuppressed, Imgproc.MORPH_CLOSE, textKernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Imgproc.morphologyDefaultBorderValue())
+            textKernel.release()
+            Imgproc.GaussianBlur(textSuppressed, textSuppressed, Size(5.0, 5.0), 0.0)
+
+            // Multi-channel Lab gradient magnitude (detects white paper on beige/colored desks).
+            computeMultiChannelGradMag(labChannels, gradMag)
+
             val meanValue = Core.mean(gray).`val`[0]
-            Imgproc.Canny(
-                gray, edges,
-                max(8.0, 0.55 * meanValue),
-                min(255.0, max(45.0, 1.45 * meanValue))
-            )
+            Imgproc.Canny(gray, edges, max(8.0, 0.50 * meanValue), min(255.0, max(42.0, 1.40 * meanValue)))
+            edgesAdaptive(textSuppressed, edgesSuppressed)
+            Core.bitwise_or(edges, edgesSuppressed, edgesAlt)
 
-            val adaptive = Mat()
-            edgesAdaptive(normalized, adaptive)
-            Core.bitwise_or(edges, adaptive, edgesAlt)
-            adaptive.release()
+            // Color/gradient edges from Lab channels
+            val gradMean = Core.mean(gradMag).`val`[0]
+            Imgproc.Canny(gradMag, colorEdges, max(12.0, gradMean * 0.9), min(255.0, max(50.0, gradMean * 2.5)))
 
-            Imgproc.threshold(normalized, threshold, 0.0, 255.0,
-                Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
-            Imgproc.threshold(normalized, thresholdInv, 0.0, 255.0,
-                Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
+            Imgproc.threshold(textSuppressed, threshold, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+            Imgproc.threshold(textSuppressed, thresholdInv, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
 
-            val k = max(5, min(rgba.width(), rgba.height()) / 45)
-            val kernelSize = if (k % 2 == 0) k + 1 else k
-            val kernel = Imgproc.getStructuringElement(
-                Imgproc.MORPH_RECT,
-                Size(kernelSize.toDouble(), kernelSize.toDouble())
-            )
+            val k = max(5, min(imgW, imgH) / 45).let { if (it % 2 == 0) it + 1 else it }
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(k.toDouble(), k.toDouble()))
             Imgproc.morphologyEx(edgesAlt, closed, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.morphologyEx(threshold, threshold, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.morphologyEx(thresholdInv, thresholdInv, Imgproc.MORPH_CLOSE, kernel)
             kernel.release()
 
-            val binaryEdges = Mat()
-            val binaryEdgesInv = Mat()
             Imgproc.Canny(threshold, binaryEdges, 30.0, 120.0)
             Imgproc.Canny(thresholdInv, binaryEdgesInv, 30.0, 120.0)
 
-            val maps = listOf(edges, edgesAlt, closed, binaryEdges, binaryEdgesInv)
+            val maps = listOf(edgesSuppressed, edgesAlt, closed, colorEdges, binaryEdges, binaryEdgesInv)
 
             data class QuadCandidate(
                 val quad: Array<Point>,
@@ -343,29 +947,23 @@ object Cleanup {
                 val mapIndex: Int
             )
 
-            val imgArea = rgba.width() * rgba.height().toDouble()
+            val imgArea = imgW * imgH.toDouble()
             val candidates = mutableListOf<QuadCandidate>()
 
             for ((mapIndex, edgeMap) in maps.withIndex()) {
                 val contours = mutableListOf<MatOfPoint>()
                 val hierarchy = Mat()
                 try {
-                    Imgproc.findContours(
-                        edgeMap,
-                        contours,
-                        hierarchy,
-                        Imgproc.RETR_EXTERNAL,
-                        Imgproc.CHAIN_APPROX_SIMPLE
-                    )
+                    Imgproc.findContours(edgeMap, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
 
                     for (contour in contours) {
                         val area = Imgproc.contourArea(contour)
-                        if (area < imgArea * 0.025) continue
+                        if (area < imgArea * 0.04) continue
 
                         val curve = MatOfPoint2f(*contour.toArray())
                         try {
                             val perimeter = Imgproc.arcLength(curve, true)
-                            for (epsilon in doubleArrayOf(0.008, 0.012, 0.018, 0.025, 0.032)) {
+                            for (epsilon in doubleArrayOf(0.008, 0.014, 0.020, 0.028, 0.036)) {
                                 val approx = MatOfPoint2f()
                                 try {
                                     Imgproc.approxPolyDP(curve, approx, perimeter * epsilon, true)
@@ -378,28 +976,27 @@ object Cleanup {
                                     if (!convex) continue
 
                                     val quad = sortPointsRobust(ap)
-                                    if (!quadIsUsable(quad, rgba.width(), rgba.height())) continue
+                                    if (!quadIsUsable(quad, imgW, imgH)) continue
 
                                     val areaNorm = (quadArea(quad) / imgArea).coerceIn(0.0, 1.0)
                                     val rectangularity = rectangularityScore(quad)
                                     val edgeSupport = quadEdgeSupport(quad, edgeMap)
+                                    val gradSupport = quadEdgeSupport(quad, colorEdges)
+                                    val combinedSupport = max(edgeSupport, gradSupport * 0.95)
                                     val parallelism = quadParallelismScore(quad)
                                     val perspectiveConsistency = perspectiveConsistencyScore(quad)
-                                    val frameContact = edgeContactScore(quad, rgba.width(), rgba.height())
+                                    val frameContact = edgeContactScore(quad, imgW, imgH)
 
-                                    if (edgeSupport < 0.24 || parallelism < 0.35) continue
+                                    if (combinedSupport < 0.25 || parallelism < 0.35) continue
 
-                                    // Do not let "largest rectangle" dominate. A page should
-                                    // have four-sided evidence, plausible perspective, and
-                                    // repeat across more than one preprocessing map.
                                     val baseScore =
-                                        areaNorm * 0.32 +
+                                        areaNorm * 0.30 +
                                         rectangularity * 0.18 +
-                                        edgeSupport * 0.25 +
+                                        combinedSupport * 0.27 +
                                         parallelism * 0.10 +
                                         perspectiveConsistency * 0.10 +
                                         frameContact * 0.03 +
-                                        quadCenterScore(quad, rgba.width(), rgba.height()) * 0.02
+                                        quadCenterScore(quad, imgW, imgH) * 0.02
 
                                     candidates += QuadCandidate(quad, baseScore, mapIndex)
                                 } finally {
@@ -416,22 +1013,34 @@ object Cleanup {
                 }
             }
 
+            // Also run Hough line quad detection as a first-class candidate on key maps
+            // so partially shadowed/rounded corners still compete cleanly.
+            for ((idx, map) in listOf(edgesSuppressed, colorEdges, edgesAlt).withIndex()) {
+                val hq = detectQuadFromHoughLines(map, imgW, imgH)
+                if (hq != null) {
+                    val areaNorm = (quadArea(hq) / imgArea).coerceIn(0.0, 1.0)
+                    val score = areaNorm * 0.30 +
+                        rectangularityScore(hq) * 0.18 +
+                        quadEdgeSupport(hq, map) * 0.27 +
+                        quadParallelismScore(hq) * 0.10 +
+                        perspectiveConsistencyScore(hq) * 0.10 +
+                        0.05
+                    candidates += QuadCandidate(hq, score, maps.size + idx)
+                }
+            }
+
             var bestScore = -1.0
             var bestQuad: Array<Point>? = null
 
             for (candidate in candidates) {
-                // Consensus is deliberately counted by preprocessing map, not by
-                // duplicate epsilon/contour candidates. This makes a real page
-                // boundary that survives different edge pipelines more trustworthy
-                // than a rectangle that appears in only one noisy threshold.
                 val agreeingMaps = mutableSetOf<Int>()
                 for (other in candidates) {
-                    if (quadDistance(candidate.quad, other.quad, rgba.width(), rgba.height()) <= 0.075) {
+                    if (quadDistance(candidate.quad, other.quad, imgW, imgH) <= 0.075) {
                         agreeingMaps += other.mapIndex
                     }
                 }
                 val mapConsensus = (agreeingMaps.size.toDouble() / maps.size).coerceIn(0.0, 1.0)
-                val score = candidate.baseScore + mapConsensus * 0.16
+                val score = candidate.baseScore + mapConsensus * 0.18
 
                 if (score > bestScore) {
                     bestScore = score
@@ -439,33 +1048,167 @@ object Cleanup {
                 }
             }
 
-            // A candidate seen by only one map can still be valid, but require
-            // substantially stronger geometric/edge evidence before accepting it.
-            if (bestQuad != null && bestScore >= 0.42) {
-                return bestQuad!!.map { PointF(it.x.toFloat(), it.y.toFloat()) }
+            var finalQuad = if (bestQuad != null && bestScore >= 0.42) bestQuad else null
+            if (finalQuad == null) {
+                for (map in listOf(edgesAlt, closed, colorEdges, edges, binaryEdges, binaryEdgesInv)) {
+                    val q = detectQuadFromHoughLines(map, imgW, imgH)
+                    if (q != null) {
+                        finalQuad = q
+                        break
+                    }
+                }
+            }
+            if (finalQuad == null) return null
+
+            if (refineEdges) {
+                finalQuad = refineQuadByEdgeLines(finalQuad, gradMag, edgesAlt, imgW, imgH)
+            }
+            return finalQuad.map { PointF(it.x.toFloat(), it.y.toFloat()) }
+        } finally {
+            labChannels.forEach { it.release() }
+            rgba.release(); bgr.release(); lab.release()
+            gray.release(); textSuppressed.release(); normalized.release(); gradMag.release()
+            edges.release(); edgesSuppressed.release(); edgesAlt.release(); colorEdges.release()
+            threshold.release(); thresholdInv.release(); closed.release()
+            binaryEdges.release(); binaryEdgesInv.release()
+        }
+    }
+
+    /**
+     * Combines gradient magnitudes from Lab (L, a, b) channels so white paper against
+     * low-luminance-contrast colored desks (wood, tan, fabric) yields crisp boundaries.
+     */
+    private fun computeMultiChannelGradMag(labChannels: List<Mat>, dstMag: Mat) {
+        if (labChannels.isEmpty()) return
+        val gx = Mat(); val gy = Mat(); val ax = Mat(); val ay = Mat(); val mag = Mat()
+        try {
+            dstMag.create(labChannels[0].size(), CvType.CV_8UC1)
+            dstMag.setTo(Scalar(0.0))
+            for ((idx, ch) in labChannels.take(3).withIndex()) {
+                val blurred = Mat()
+                Imgproc.GaussianBlur(ch, blurred, Size(3.0, 3.0), 0.0)
+                Imgproc.Sobel(blurred, gx, CvType.CV_16S, 1, 0, 3)
+                Imgproc.Sobel(blurred, gy, CvType.CV_16S, 0, 1, 3)
+                blurred.release()
+                Core.convertScaleAbs(gx, ax)
+                Core.convertScaleAbs(gy, ay)
+                Core.addWeighted(ax, 0.5, ay, 0.5, 0.0, mag)
+                // Boost chroma channels slightly because a/b range is tighter than L.
+                if (idx > 0) Core.multiply(mag, Scalar(1.6), mag)
+                Core.max(dstMag, mag, dstMag)
+            }
+        } finally {
+            gx.release(); gy.release(); ax.release(); ay.release(); mag.release()
+        }
+    }
+
+    /**
+     * Refines a coarse 4-corner quad by fitting straight lines (Huber M-estimator) to
+     * strongest gradient peaks along each of the 4 sides and intersecting them.
+     * Eliminates clipped-corner / trapezoidal skew from approxPolyDP!
+     */
+    private fun refineQuadByEdgeLines(
+        coarse: Array<Point>,
+        gradMag: Mat,
+        edgeMap: Mat,
+        imgW: Int,
+        imgH: Int
+    ): Array<Point> {
+        val minDim = min(imgW, imgH).toDouble()
+        val band = max(6, (minDim * 0.028).toInt())
+        val fittedLines = arrayOfNulls<DoubleArray>(4)
+
+        for (edgeIdx in 0..3) {
+            val a = coarse[edgeIdx]
+            val b = coarse[(edgeIdx + 1) % 4]
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val len = Math.hypot(dx, dy)
+            if (len < 20.0) continue
+
+            val ux = dx / len
+            val uy = dy / len
+            // Normal perpendicular to the edge
+            val nx = -uy
+            val ny = ux
+
+            val samples = max(24, min(64, (len / 8.0).toInt()))
+            val pts = mutableListOf<Point>()
+
+            for (s in 0 until samples) {
+                // Skip outer 8% near corners to avoid rounded corner / finger pull.
+                val t = 0.08 + 0.84 * (s.toDouble() / max(1, samples - 1))
+                val sx = a.x + dx * t
+                val sy = a.y + dy * t
+
+                var bestVal = 0.0
+                var bestPt: Point? = null
+                for (d in -band..band) {
+                    val px = (sx + nx * d).toInt()
+                    val py = (sy + ny * d).toInt()
+                    if (px !in 0 until imgW || py !in 0 until imgH) continue
+                    val g = gradMag.get(py, px)?.getOrNull(0) ?: 0.0
+                    val e = edgeMap.get(py, px)?.getOrNull(0) ?: 0.0
+                    val score = g + (if (e > 0.0) 35.0 else 0.0) - abs(d) * 1.1
+                    if (score > bestVal && g >= 14.0) {
+                        bestVal = score
+                        bestPt = Point(px.toDouble(), py.toDouble())
+                    }
+                }
+                if (bestPt != null) pts += bestPt
             }
 
-            // Lines are a second, independent detector. Unlike the old fallback,
-            // it does not simply take the first/last horizontal and vertical line;
-            // it searches for two opposite line pairs and scores their intersections.
-            for (map in listOf(edgesAlt, closed, edges, binaryEdges, binaryEdgesInv)) {
-                val q = detectQuadFromHoughLines(map, rgba.width(), rgba.height())
-                if (q != null) return q.map { PointF(it.x.toFloat(), it.y.toFloat()) }
+            if (pts.size >= 10) {
+                val ptsMat = MatOfPoint2f(*pts.toTypedArray())
+                val lineMat = Mat()
+                try {
+                    Imgproc.fitLine(ptsMat, lineMat, Imgproc.DIST_HUBER, 0.0, 0.01, 0.01)
+                    val v = FloatArray(4)
+                    lineMat.get(0, 0, v)
+                    val vx = v[0].toDouble()
+                    val vy = v[1].toDouble()
+                    val x0 = v[2].toDouble()
+                    val y0 = v[3].toDouble()
+                    // Reject if fitted line deviates > 10° from coarse edge direction.
+                    val dot = abs(vx * ux + vy * uy).coerceIn(0.0, 1.0)
+                    val devDeg = Math.toDegrees(Math.acos(dot))
+                    if (devDeg <= 10.0) {
+                        fittedLines[edgeIdx] = doubleArrayOf(x0 - vx * 2000.0, y0 - vy * 2000.0, x0 + vx * 2000.0, y0 + vy * 2000.0)
+                    }
+                } finally {
+                    ptsMat.release()
+                    lineMat.release()
+                }
             }
-            return null
-        } finally {
-            rgba.release()
-            gray.release()
-            normalized.release()
-            edges.release()
-            edgesAlt.release()
-            threshold.release()
-            thresholdInv.release()
-            closed.release()
-            // binary edge maps are created only for this detection pass.
-            // Release them after contour/Hough evaluation.
-            // (They are intentionally not part of the class state.)
         }
+
+        val lines = Array(4) { i ->
+            fittedLines[i] ?: doubleArrayOf(
+                coarse[i].x, coarse[i].y,
+                coarse[(i + 1) % 4].x, coarse[(i + 1) % 4].y
+            )
+        }
+
+        val tl = lineIntersection(lines[3], lines[0]) ?: return coarse
+        val tr = lineIntersection(lines[0], lines[1]) ?: return coarse
+        val br = lineIntersection(lines[1], lines[2]) ?: return coarse
+        val bl = lineIntersection(lines[2], lines[3]) ?: return coarse
+
+        val candidate = arrayOf(
+            clampPoint(tl, imgW, imgH),
+            clampPoint(tr, imgW, imgH),
+            clampPoint(br, imgW, imgH),
+            clampPoint(bl, imgW, imgH)
+        )
+        val maxShift = minDim * 0.075
+        for (i in 0..3) {
+            if (distance(candidate[i], coarse[i]) > maxShift) return coarse
+        }
+        val convexMat = MatOfPoint(*candidate)
+        val isConvex = Imgproc.isContourConvex(convexMat)
+        convexMat.release()
+        if (!isConvex || !quadIsUsable(candidate, imgW, imgH)) return coarse
+        return sortPointsRobust(candidate)
     }
 
     private fun perspectiveConsistencyScore(q: Array<Point>): Double {
@@ -546,16 +1289,16 @@ object Cleanup {
     private fun quadIsUsable(q: Array<Point>, width: Int, height: Int): Boolean {
         if (q.size != 4) return false
         val imageArea = width.toDouble() * height.toDouble()
-        if (quadArea(q) < imageArea * 0.025) return false
+        if (quadArea(q) < imageArea * 0.03) return false
 
         for (i in 0..3) {
             val a = q[i]
             val b = q[(i + 1) % 4]
-            if (distance(a, b) < min(width, height) * 0.025) return false
+            if (distance(a, b) < min(width, height) * 0.03) return false
             val prev = q[(i + 3) % 4]
             val next = q[(i + 1) % 4]
             val cornerAngle = angle(prev, a, next)
-            if (cornerAngle.isNaN() || cornerAngle < 22.0 || cornerAngle > 158.0) return false
+            if (cornerAngle.isNaN() || cornerAngle < 24.0 || cornerAngle > 156.0) return false
         }
         return true
     }
@@ -660,8 +1403,6 @@ object Cleanup {
 
             if (all.size < 4) return null
 
-            // Keep the strongest segments so the fallback remains fast and does
-            // not get dominated by text strokes and tiny background edges.
             val strongest = all.sortedByDescending { it.length }.take(28)
 
             fun angleDelta(a: Double, b: Double): Double {
@@ -675,13 +1416,6 @@ object Cleanup {
                 val nx = -Math.sin(theta)
                 val ny = Math.cos(theta)
                 return abs((b.mx - a.mx) * nx + (b.my - a.my) * ny)
-            }
-
-            fun linePairScore(a: HLine, b: HLine): Double {
-                val parallel = (1.0 - angleDelta(a.angle, b.angle) / 18.0).coerceIn(0.0, 1.0)
-                val sep = separation(a, b)
-                val sepScore = (sep / (minDim * 0.75)).coerceIn(0.0, 1.0)
-                return parallel * 0.55 + sepScore * 0.45
             }
 
             var best: Array<Point>? = null
@@ -769,16 +1503,26 @@ object Cleanup {
         return Point(p.x.coerceIn(0.0, w.toDouble()), p.y.coerceIn(0.0, h.toDouble()))
     }
 
+    /**
+     * Orders four corners cyclically clockwise as [TL, TR, BR, BL], normalizing
+     * by quad bounding span so tall narrow documents still pick true Top-Left.
+     */
     private fun sortPointsRobust(src: Array<Point>): Array<Point> {
         if (src.size != 4) return src
         val pts = src.toMutableList()
         val cx = pts.sumOf { it.x } / 4.0
         val cy = pts.sumOf { it.y } / 4.0
+        // atan2(y-cy, x-cx) in screen coords (y down) increases clockwise:
+        // -3pi/4 (TL) -> -pi/4 (TR) -> +pi/4 (BR) -> +3pi/4 (BL)
         pts.sortBy { atan2(it.y - cy, it.x - cx) }
+        val spanX = max(1.0, pts.maxOf { it.x } - pts.minOf { it.x })
+        val spanY = max(1.0, pts.maxOf { it.y } - pts.minOf { it.y })
         var start = 0
         var best = Double.MAX_VALUE
         for (i in 0 until 4) {
-            val s = pts[i].x + pts[i].y
+            val nx = (pts[i].x - cx) / spanX
+            val ny = (pts[i].y - cy) / spanY
+            val s = nx + ny
             if (s < best) {
                 best = s
                 start = i
@@ -787,41 +1531,12 @@ object Cleanup {
         return Array(4) { i -> pts[(start + i) % 4] }
     }
 
-    private fun rectScore(q: Array<Point>): Double {
-        var score = 0.0
-        for (i in 0 until 4) {
-            val a = q[i]
-            val prev = q[(i + 3) % 4]
-            val next = q[(i + 1) % 4]
-            val ang = angle(prev, a, next)
-            if (ang.isNaN() || ang.isInfinite()) return -1.0
-            if (ang < 60.0 || ang > 120.0) return -1.0
-            val dev = abs(ang - 90.0)
-            val perCorner = 30.0 - dev
-            if (perCorner > 0) score += perCorner
-        }
-        return score
-    }
-
     private fun angle(b: Point, a: Point, c: Point): Double {
         val abx = b.x - a.x; val aby = b.y - a.y
         val acx = c.x - a.x; val acy = c.y - a.y
         val num = abx * acx + aby * acy
         val den = Math.hypot(abx, aby) * Math.hypot(acx, acy) + 1e-9
         return Math.toDegrees(Math.acos(max(-1.0, min(1.0, num / den))))
-    }
-
-    private fun hasAcuteOrReflexAngles(q: Array<Point>): Boolean {
-        val p = sortPointsRobust(q)
-        for (i in 0 until 4) {
-            val a = p[i]
-            val prev = p[(i + 3) % 4]
-            val next = p[(i + 1) % 4]
-            val ang = angle(prev, a, next)
-            if (ang.isNaN() || ang.isInfinite()) return true
-            if (ang < 28.0 || ang > 152.0) return true
-        }
-        return false
     }
 
     private fun quadArea(q: Array<Point>): Double {
@@ -837,174 +1552,124 @@ object Cleanup {
     private fun distance(a: Point, b: Point): Double = Math.hypot(a.x - b.x, a.y - b.y)
 
     /**
-     * Refines one document corner from a user-provided point.
-     *
-     * The user can tap close to the real paper corner even when the automatic
-     * quadrilateral is slightly wrong. We inspect a local ROI, find strong
-     * Harris/Shi-Tomasi corners, sub-pixel refine them, and choose the candidate
-     * that balances proximity to the tap with local corner strength.
-     */
-    /**
-     * Finds the page corner nearest a user-guided point. Unlike plain feature
-     * detection, this combines local Canny/Hough line intersections with
-     * sub-pixel corners, so a weak paper corner can still be recovered.
+     * Finds the page corner nearest a user-guided point by combining local Canny/Hough
+     * line intersections with sub-pixel Shi-Tomasi corners.
      */
     fun refineCornerNear(src: Bitmap, tapX: Float, tapY: Float, radiusPx: Float = 520f): PointF? {
         if (!ensureLoaded()) return null
         if (tapX !in 0f..src.width.toFloat() || tapY !in 0f..src.height.toFloat()) return null
 
-        val rgba=Mat(); val gray=Mat(); val roi=Mat(); val edges=Mat(); val lines=Mat()
+        val rgba = Mat(); val gray = Mat(); val roi = Mat(); val edges = Mat(); val lines = Mat()
         try {
             Utils.bitmapToMat(src, rgba)
             Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
 
-            val maxRadius=max(src.width,src.height)*0.32f
-            val radius=radiusPx.coerceIn(140f,720f).coerceAtMost(maxRadius.coerceAtLeast(140f))
-            val left=max(0,(tapX-radius).toInt())
-            val top=max(0,(tapY-radius).toInt())
-            val right=min(gray.cols(),(tapX+radius).toInt()+1)
-            val bottom=min(gray.rows(),(tapY+radius).toInt()+1)
-            if(right-left<48||bottom-top<48)return null
+            val maxRadius = max(src.width, src.height) * 0.32f
+            val radius = radiusPx.coerceIn(140f, 720f).coerceAtMost(maxRadius.coerceAtLeast(140f))
+            val left = max(0, (tapX - radius).toInt())
+            val top = max(0, (tapY - radius).toInt())
+            val right = min(gray.cols(), (tapX + radius).toInt() + 1)
+            val bottom = min(gray.rows(), (tapY + radius).toInt() + 1)
+            if (right - left < 48 || bottom - top < 48) return null
 
-            gray.submat(top,bottom,left,right).copyTo(roi)
-            Imgproc.GaussianBlur(roi,roi,Size(3.0,3.0),0.0)
+            gray.submat(top, bottom, left, right).copyTo(roi)
+            Imgproc.GaussianBlur(roi, roi, Size(3.0, 3.0), 0.0)
 
-            val canny=Mat()
+            val canny = Mat()
             try {
-                Imgproc.Canny(roi,canny,18.0,75.0)
-                val adaptive=Mat()
+                Imgproc.Canny(roi, canny, 18.0, 75.0)
+                val adaptive = Mat()
                 try {
-                    edgesAdaptive(roi,adaptive)
-                    Core.bitwise_or(canny,adaptive,edges)
+                    edgesAdaptive(roi, adaptive)
+                    Core.bitwise_or(canny, adaptive, edges)
                 } finally { adaptive.release() }
             } finally { canny.release() }
 
-            val k=Imgproc.getStructuringElement(Imgproc.MORPH_RECT,Size(5.0,5.0))
-            Imgproc.morphologyEx(edges,edges,Imgproc.MORPH_CLOSE,k); k.release()
+            val k = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+            Imgproc.morphologyEx(edges, edges, Imgproc.MORPH_CLOSE, k); k.release()
 
-            val minLine=max(16,min(roi.cols(),roi.rows())/12)
-            Imgproc.HoughLinesP(edges,lines,1.0,Math.PI/180.0,max(10,minLine/2),minLine.toDouble(),14.0)
+            val minLine = max(16, min(roi.cols(), roi.rows()) / 12)
+            Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180.0, max(10, minLine / 2), minLine.toDouble(), 14.0)
 
-            data class L(val x1:Double,val y1:Double,val x2:Double,val y2:Double,val angle:Double,val len:Double)
-            val all=mutableListOf<L>()
-            for(i in 0 until lines.rows()){
-                val v=lines.get(i,0); val dx=v[2]-v[0]; val dy=v[3]-v[1]
-                val len=Math.hypot(dx,dy); if(len<minLine)continue
-                var a=Math.toDegrees(atan2(dy,dx)); a=((a%180.0)+180.0)%180.0
-                all.add(L(v[0],v[1],v[2],v[3],a,len))
+            data class L(val x1: Double, val y1: Double, val x2: Double, val y2: Double, val angle: Double, val len: Double)
+            val all = mutableListOf<L>()
+            for (i in 0 until lines.rows()) {
+                val v = lines.get(i, 0) ?: continue
+                val dx = v[2] - v[0]; val dy = v[3] - v[1]
+                val len = Math.hypot(dx, dy); if (len < minLine) continue
+                var a = Math.toDegrees(atan2(dy, dx)); a = ((a % 180.0) + 180.0) % 180.0
+                all.add(L(v[0], v[1], v[2], v[3], a, len))
             }
 
-            fun angleDelta(a:Double,b:Double):Double {
-                var d=abs(a-b); if(d>90.0)d=180.0-d; return d
+            fun angleDelta(a: Double, b: Double): Double {
+                var d = abs(a - b); if (d > 90.0) d = 180.0 - d; return d
             }
-            fun intersect(a:L,b:L):Point? {
-                val den=(a.x1-a.x2)*(b.y1-b.y2)-(a.y1-a.y2)*(b.x1-b.x2)
-                if(abs(den)<1e-8)return null
-                val t=((a.x1-b.x1)*(b.y1-b.y2)-(a.y1-b.y1)*(b.x1-b.x2))/den
-                return Point(a.x1+t*(a.x2-a.x1),a.y1+t*(a.y2-a.y1))
+            fun intersect(a: L, b: L): Point? {
+                val den = (a.x1 - a.x2) * (b.y1 - b.y2) - (a.y1 - a.y2) * (b.x1 - b.x2)
+                if (abs(den) < 1e-8) return null
+                val t = ((a.x1 - b.x1) * (b.y1 - b.y2) - (a.y1 - b.y1) * (b.x1 - b.x2)) / den
+                return Point(a.x1 + t * (a.x2 - a.x1), a.y1 + t * (a.y2 - a.y1))
             }
-            fun lineDistance(p:Point,l:L):Double {
-                val cross=abs((p.x-l.x1)*(l.y2-l.y1)-(p.y-l.y1)*(l.x2-l.x1))
-                return cross/(l.len+1e-6)
+            fun lineDistance(p: Point, l: L): Double {
+                val cross = abs((p.x - l.x1) * (l.y2 - l.y1) - (p.y - l.y1) * (l.x2 - l.x1))
+                return cross / (l.len + 1e-6)
             }
-            fun extensionPenalty(p:Point,l:L):Double {
-                val dx=l.x2-l.x1; val dy=l.y2-l.y1; val len2=dx*dx+dy*dy
-                if(len2<1e-8)return 100.0
-                val t=((p.x-l.x1)*dx+(p.y-l.y1)*dy)/len2
-                return when { t<0.0->min(100.0,-t*l.len); t>1.0->min(100.0,(t-1.0)*l.len); else->0.0 }
-            }
-
-            var best:Point?=null; var bestScore=Double.POSITIVE_INFINITY
-            val tapLocalX=tapX-left; val tapLocalY=tapY-top
-
-            for(i in 0 until all.size) {
-                val a=all[i]
-                for(j in i+1 until all.size) {
-                    val b=all[j]
-                    val delta=angleDelta(a.angle,b.angle)
-                    if(delta<50.0||delta>90.0)continue
-                    val p=intersect(a,b)?:continue
-                    if(p.x<-40||p.x>roi.cols()+40||p.y<-40||p.y>roi.rows()+40)continue
-                    val dist=Math.hypot(p.x-tapLocalX,p.y-tapLocalY)
-                    if(dist>radius*0.80)continue
-                    val lineError=lineDistance(p,a)+lineDistance(p,b)
-                    val extension=extensionPenalty(p,a)+extensionPenalty(p,b)
-                    val lengthBonus=min(80.0,(a.len+b.len)*0.10)
-                    val score=dist+lineError*2.0+extension*0.75-lengthBonus
-                    if(score<bestScore){bestScore=score;best=Point(p.x+left,p.y+top)}
+            fun extensionPenalty(p: Point, l: L): Double {
+                val dx = l.x2 - l.x1; val dy = l.y2 - l.y1; val len2 = dx * dx + dy * dy
+                if (len2 < 1e-8) return 100.0
+                val t = ((p.x - l.x1) * dx + (p.y - l.y1) * dy) / len2
+                return when {
+                    t < 0.0 -> min(100.0, -t * l.len)
+                    t > 1.0 -> min(100.0, (t - 1.0) * l.len)
+                    else -> 0.0
                 }
             }
 
-            if(best==null) {
-                val corners=MatOfPoint()
+            var best: Point? = null; var bestScore = Double.POSITIVE_INFINITY
+            val tapLocalX = tapX - left; val tapLocalY = tapY - top
+
+            for (i in 0 until all.size) {
+                val a = all[i]
+                for (j in i + 1 until all.size) {
+                    val b = all[j]
+                    val delta = angleDelta(a.angle, b.angle)
+                    if (delta < 50.0 || delta > 90.0) continue
+                    val p = intersect(a, b) ?: continue
+                    if (p.x < -40 || p.x > roi.cols() + 40 || p.y < -40 || p.y > roi.rows() + 40) continue
+                    val dist = Math.hypot(p.x - tapLocalX, p.y - tapLocalY)
+                    if (dist > radius * 0.80) continue
+                    val lineError = lineDistance(p, a) + lineDistance(p, b)
+                    val extension = extensionPenalty(p, a) + extensionPenalty(p, b)
+                    val lengthBonus = min(80.0, (a.len + b.len) * 0.10)
+                    val score = dist + lineError * 2.0 + extension * 0.75 - lengthBonus
+                    if (score < bestScore) { bestScore = score; best = Point(p.x + left, p.y + top) }
+                }
+            }
+
+            if (best == null) {
+                val corners = MatOfPoint()
                 try {
-                    Imgproc.goodFeaturesToTrack(roi,corners,160,0.0015,5.0,Mat(),7,true,0.02)
-                    if(!corners.empty()) {
-                        val p2=MatOfPoint2f(*corners.toArray().map{Point(it.x,it.y)}.toTypedArray())
+                    Imgproc.goodFeaturesToTrack(roi, corners, 160, 0.0015, 5.0, Mat(), 7, true, 0.02)
+                    if (!corners.empty()) {
+                        val p2 = MatOfPoint2f(*corners.toArray().map { Point(it.x, it.y) }.toTypedArray())
                         try {
-                            Imgproc.cornerSubPix(roi,p2,Size(7.0,7.0),Size(-1.0,-1.0),
-                                org.opencv.core.TermCriteria(org.opencv.core.TermCriteria.EPS+org.opencv.core.TermCriteria.MAX_ITER,50,0.01))
-                            for(p in p2.toArray()){
-                                val d=Math.hypot(p.x-tapLocalX,p.y-tapLocalY)
-                                if(d<=radius*0.80&&d<bestScore){bestScore=d;best=Point(p.x+left,p.y+top)}
+                            Imgproc.cornerSubPix(
+                                roi, p2, Size(7.0, 7.0), Size(-1.0, -1.0),
+                                TermCriteria(TermCriteria.EPS + TermCriteria.MAX_ITER, 50, 0.01)
+                            )
+                            for (p in p2.toArray()) {
+                                val d = Math.hypot(p.x - tapLocalX, p.y - tapLocalY)
+                                if (d <= radius * 0.80 && d < bestScore) { bestScore = d; best = Point(p.x + left, p.y + top) }
                             }
                         } finally { p2.release() }
                     }
                 } finally { corners.release() }
             }
-            return best?.let{PointF(it.x.toFloat(),it.y.toFloat())}
-        } catch(_:Throwable){ return null }
-        finally { rgba.release();gray.release();roi.release();edges.release();lines.release() }
-    }
-
-    private fun isLowLight(rgba: Mat): Boolean {
-        val gray = Mat()
-        try {
-            Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-            val total = gray.total().toInt()
-            val buf = ByteArray(total)
-            gray.get(0, 0, buf)
-            val hist = IntArray(256)
-            for (i in 0 until total) {
-                hist[buf[i].toInt() and 0xFF]++
-            }
-            var cum = 0L
-            val target = total.toLong() / 2
-            for (i in 0 until 256) {
-                cum += hist[i]
-                if (cum >= target) return i < 60
-            }
-            return false
+            return best?.let { PointF(it.x.toFloat(), it.y.toFloat()) }
+        } catch (_: Throwable) {
+            return null
         } finally {
-            gray.release()
-        }
-    }
-
-    private fun preprocessLowLight(rgbaOrGray: Mat) {
-        val gray = Mat()
-        try {
-            if (rgbaOrGray.channels() != 1) {
-                Imgproc.cvtColor(rgbaOrGray, gray, Imgproc.COLOR_RGBA2GRAY)
-            } else {
-                gray.release()
-                return
-            }
-            val f = Mat()
-            gray.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-            Core.pow(f, 0.75, f)
-            Core.multiply(f, Scalar(255.0), f)
-            f.convertTo(gray, CvType.CV_8U)
-            f.release()
-            val clahe: CLAHE = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
-            clahe.apply(gray, gray)
-            clahe.collectGarbage()
-            val sharp = Mat()
-            Imgproc.GaussianBlur(gray, sharp, Size(0.0, 0.0), 1.2)
-            Core.addWeighted(gray, 1.6, sharp, -0.6, 0.0, gray)
-            sharp.release()
-            Imgproc.cvtColor(gray, rgbaOrGray, Imgproc.COLOR_GRAY2RGBA)
-        } finally {
-            gray.release()
+            rgba.release(); gray.release(); roi.release(); edges.release(); lines.release()
         }
     }
 }

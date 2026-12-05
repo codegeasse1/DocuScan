@@ -58,6 +58,13 @@ class HistoryStore(context: Context) {
         save(load().filter { it.id != id })
     }
 
+    fun rename(id: Long, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return
+        val updated = load().map { if (it.id == id) it.copy(title = trimmed) else it }
+        save(updated)
+    }
+
     private fun save(list: List<DocRecord>) {
         try {
             val arr = JSONArray()

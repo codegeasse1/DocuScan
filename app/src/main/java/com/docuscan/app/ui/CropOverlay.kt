@@ -108,8 +108,11 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
     var aspectRatio by remember { mutableStateOf(CropAspectRatio.AUTO) }
     var customRatioText by remember { mutableStateOf("1.4142") }
     var customDialog by remember { mutableStateOf(false) }
+    var detectToken by remember { mutableIntStateOf(0) }
     var detecting by remember { mutableStateOf(false) }
-    var refiningCorner by remember { mutableStateOf(false) }
+    var applyingCrop by remember { mutableStateOf(false) }
+    var autoStraighten by remember { mutableStateOf(true) }
+    var dragFingerPos by remember { mutableStateOf<Offset?>(null) }
     var hint by remember { mutableStateOf<String?>(null) }
     val snapActive = remember { mutableStateListOf(false, false, false, false) }
     var snapHighlight by remember { mutableIntStateOf(-1) }
@@ -311,6 +314,7 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
     }
 
     fun applyCrop() {
+        if (applyingCrop) return
         var a = 0f
         for (i in 0..3) {
             val j = (i + 1) % 4
@@ -325,8 +329,6 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                 ((p.y - f.top) / f.height) * rotBitmap.height
             )
         }
-        // MakeACopy warp target-size semantics: Auto = Zhang & He projective estimate,
-        // Original = pixel-distance heuristic, fixed ratios = explicit short/long.
         val mode: WarpTarget.WarpMode
         val ratio: Double?
         when (aspectRatio) {
@@ -347,20 +349,35 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                 ratio = aspectRatio.shortOverLong()
             }
         }
-        val (outW, outH) = WarpTarget.compute(q.toTypedArray(), mode, ratio, rotBitmap.width, rotBitmap.height)
-        onApply(BitmapUtil.perspectiveWarp(rotBitmap, q, outW, outH))
+        applyingCrop = true
+        val doStraighten = autoStraighten
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                val (outW, outH) = WarpTarget.compute(q.toTypedArray(), mode, ratio, rotBitmap.width, rotBitmap.height)
+                val warped = BitmapUtil.perspectiveWarp(rotBitmap, q, outW, outH)
+                if (doStraighten) {
+                    val leveled = Cleanup.autoStraighten(warped)
+                    if (leveled !== warped) runCatching { warped.recycle() }
+                    leveled
+                } else {
+                    warped
+                }
+            }
+            applyingCrop = false
+            onApply(result)
+        }
     }
 
     fun rotateLeft() {
         userInteracted = false
-        rotBitmap = BitmapUtil.rotate90(rotBitmap)
+        rotBitmap = BitmapUtil.rotate(rotBitmap, -90)
         reset()
         cropRevision++
     }
 
     fun rotateRight() {
         userInteracted = false
-        rotBitmap = BitmapUtil.rotate90(BitmapUtil.rotate90(BitmapUtil.rotate90(rotBitmap)))
+        rotBitmap = BitmapUtil.rotate(rotBitmap, 90)
         reset()
         cropRevision++
     }
@@ -418,6 +435,7 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                                 if (selectedCorner >= 0) {
                                     dragCorner = selectedCorner
                                     lastDraggedCorner = selectedCorner
+                                    dragFingerPos = corner(selectedCorner)
                                     edgeDrag = null
                                     return@detectDragGestures
                                 }
@@ -462,6 +480,7 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                                         snapActive[i]
                                     )
                                     setViewCorner(i, res.x.toFloat(), res.y.toFloat())
+                                    dragFingerPos = Offset(res.x.toFloat(), res.y.toFloat())
                                     snapActive[(i + 3) % 4] = res.prevEdgeSnapped
                                     snapActive[i] = res.nextEdgeSnapped
                                     snapHighlight = when {
@@ -488,10 +507,12 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                             },
                             onDragEnd = {
                                 dragCorner = -1
+                                dragFingerPos = null
                                 edgeDrag = null
                             },
                             onDragCancel = {
                                 dragCorner = -1
+                                dragFingerPos = null
                                 edgeDrag = null
                             }
                         )
@@ -577,13 +598,49 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                     canvas.drawCircle(c.x, c.y, 14.dp.toPx(), Paint().apply { color = android.graphics.Color.WHITE })
                     canvas.drawCircle(c.x, c.y, 9.dp.toPx(), Paint().apply { color = accentInt })
                 }
+
+                // Precision corner magnifier loupe when dragging a corner
+                val loupeTarget = dragFingerPos
+                if (dragCorner >= 0 && loupeTarget != null && f.width > 1f && f.height > 1f) {
+                    val loupeRadius = 56.dp.toPx()
+                    val pad = 16.dp.toPx()
+                    val lx = if (loupeTarget.x < size.width * 0.5f) size.width - loupeRadius - pad else loupeRadius + pad
+                    val ly = loupeRadius + pad
+                    val bx = (((loupeTarget.x - f.left) / f.width) * rotBitmap.width).coerceIn(0f, rotBitmap.width.toFloat())
+                    val by = (((loupeTarget.y - f.top) / f.height) * rotBitmap.height).coerceIn(0f, rotBitmap.height.toFloat())
+                    val halfSrc = (minOf(rotBitmap.width, rotBitmap.height) * 0.08f).coerceIn(28f, 160f)
+                    val srcRect = android.graphics.Rect(
+                        (bx - halfSrc).toInt().coerceIn(0, rotBitmap.width - 2),
+                        (by - halfSrc).toInt().coerceIn(0, rotBitmap.height - 2),
+                        (bx + halfSrc).toInt().coerceIn(2, rotBitmap.width),
+                        (by + halfSrc).toInt().coerceIn(2, rotBitmap.height)
+                    )
+                    val dstRect = RectF(lx - loupeRadius, ly - loupeRadius, lx + loupeRadius, ly + loupeRadius)
+                    val clipCircle = Path().apply { addCircle(lx, ly, loupeRadius, Path.Direction.CW) }
+                    canvas.save()
+                    canvas.clipPath(clipCircle)
+                    canvas.drawColor(android.graphics.Color.BLACK)
+                    canvas.drawBitmap(rotBitmap, srcRect, dstRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                    val crossPaint = Paint().apply {
+                        color = accentInt
+                        strokeWidth = 1.8.dp.toPx()
+                    }
+                    canvas.drawLine(lx - 14.dp.toPx(), ly, lx + 14.dp.toPx(), ly, crossPaint)
+                    canvas.drawLine(lx, ly - 14.dp.toPx(), lx, ly + 14.dp.toPx(), crossPaint)
+                    canvas.restore()
+                    canvas.drawCircle(lx, ly, loupeRadius, Paint().apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = 3.dp.toPx()
+                        color = android.graphics.Color.WHITE
+                    })
+                }
             }
 
-            if (detecting || refiningCorner) {
+            if (detecting || applyingCrop) {
                 Surface(
                     modifier = Modifier.align(Alignment.Center),
                     shape = RoundedCornerShape(16.dp),
-                    color = Color.Black.copy(alpha = 0.6f),
+                    color = Color.Black.copy(alpha = 0.65f),
                     contentColor = Color.White
                 ) {
                     Row(
@@ -592,7 +649,10 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                     ) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
                         Spacer(Modifier.width(8.dp))
-                        Text(if (detecting) "Detecting edges…" else "Refining corner…", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            if (applyingCrop) "Straightening & warping…" else "Detecting page edges…",
+                            style = MaterialTheme.typography.labelMedium
+                        )
                     }
                 }
             }
@@ -622,7 +682,7 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Surface(
                         onClick = { rotateLeft() },
@@ -651,13 +711,19 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                             fontWeight = FontWeight.Bold
                         )
                     }
+                    Spacer(Modifier.width(4.dp))
+                    FilterChip(
+                        selected = autoStraighten,
+                        onClick = { autoStraighten = !autoStraighten },
+                        label = { Text("Straighten", color = Color.White) }
+                    )
                 }
 
                 LazyRow(
                     Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     items(CropAspectRatio.entries) { r ->

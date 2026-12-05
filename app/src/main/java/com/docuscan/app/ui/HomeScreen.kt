@@ -24,19 +24,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.docuscan.app.DocViewModel
+import com.docuscan.app.ScannedPage
 import com.docuscan.app.Tab
 import com.docuscan.app.data.DocRecord
 import com.docuscan.app.scan.BitmapUtil
@@ -55,11 +63,17 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
+
+    var importingPdf by remember { mutableStateOf(false) }
+    var importCur by remember { mutableIntStateOf(0) }
+    var importTot by remember { mutableIntStateOf(0) }
+    var importCancel by remember { mutableStateOf<AtomicBoolean?>(null) }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia()
@@ -79,11 +93,31 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            val cancelFlag = AtomicBoolean(false)
+            importCancel = cancelFlag
+            importCur = 0
+            importTot = 0
+            importingPdf = true
             scope.launch {
-                val pages = withContext(Dispatchers.IO) { PdfImport.renderAll(context, uri) }
-                if (pages != null && pages.isNotEmpty()) {
-                    snackbar.showSnackbar("Imported ${pages.size} page${if (pages.size > 1) "s" else ""} from PDF")
-                    vm.addPdfPages(pages)
+                val importedPages = withContext(Dispatchers.IO) {
+                    val list = mutableListOf<ScannedPage>()
+                    PdfImport.renderStreaming(
+                        context = context,
+                        uri = uri,
+                        onPage = { bmp -> list.add(vm.addImportedPageSync(bmp)) },
+                        onProgress = { cur, tot ->
+                            importCur = cur
+                            importTot = tot
+                        },
+                        isCancelled = { cancelFlag.get() }
+                    )
+                    list
+                }
+                importingPdf = false
+                importCancel = null
+                if (importedPages.isNotEmpty()) {
+                    snackbar.showSnackbar("Imported ${importedPages.size} page${if (importedPages.size > 1) "s" else ""} from PDF")
+                    vm.commitImportedPages(importedPages)
                 } else {
                     snackbar.showSnackbar("Couldn't read that PDF")
                 }
@@ -92,6 +126,30 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
     }
 
     LaunchedEffect(Unit) { vm.refreshDocs() }
+
+    if (importingPdf) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Importing PDF…") },
+            text = {
+                Column {
+                    val tot = importTot.coerceAtLeast(1)
+                    val prog = if (importTot > 0) (importCur.toFloat() / tot).coerceIn(0f, 1f) else 0f
+                    Text(if (importTot > 0) "Page $importCur of $importTot" else "Opening PDF…")
+                    Spacer(Modifier.height(10.dp))
+                    if (importTot > 0) {
+                        LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { importCancel?.set(true) }) { Text("Cancel") }
+            }
+        )
+    }
 
     Column(
         Modifier
@@ -118,17 +176,55 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
             Column {
                 Text("DocuScan", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Document scanner",
+                    "Pro document & book scanner",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        Spacer(Modifier.height(20.dp))
+        if (vm.pages.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                shape = RoundedCornerShape(18.dp)
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            vm.documentTitle.ifBlank { "Active Scan" },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            "${vm.pages.size} page${if (vm.pages.size > 1) "s" else ""} ready in draft",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                    TextButton(onClick = { vm.newDoc() }) { Text("Discard") }
+                    Button(onClick = { vm.openEditor() }) { Text("Resume") }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
 
         HeroCard(
-            onCamera = { vm.openCamera(fromEditor = false) },
+            onSingleScan = {
+                vm.updateSettings(vm.settings.copy(batchScanDefault = false))
+                vm.openCamera(fromEditor = false)
+            },
+            onBookBatchScan = {
+                vm.updateSettings(vm.settings.copy(batchScanDefault = true))
+                vm.openCamera(fromEditor = false)
+            },
             onGallery = {
                 galleryLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -142,14 +238,14 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
                 .padding(top = 8.dp),
             horizontalArrangement = Arrangement.Center
         ) {
-            TextButton(onClick = { pdfLauncher.launch(arrayOf("application/pdf")) }) {
+            OutlinedButton(onClick = { pdfLauncher.launch(arrayOf("application/pdf")) }) {
                 Icon(AppIcons.Gallery, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Import a PDF")
+                Text("Import PDF")
             }
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(22.dp))
 
         if (vm.docs.isNotEmpty()) {
             Row(
@@ -168,7 +264,7 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
                     RecentDocCard(doc) { vm.selectTab(Tab.Documents) }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(22.dp))
         }
 
         Card(
@@ -188,8 +284,8 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(
-                    "Auto-crop detects the page edges. 22 filters (incl. MakeACopy's Enhanced), brightness & contrast, " +
-                        "multi-page documents and one-tap PDF or JPG export.",
+                    "Live edge tracking, sub-pixel perspective straightening, shadow-removing scanner filters " +
+                        "(Natural, Enhanced, Clean Text, Sauvola B&W), 2-page book split, and streaming PDF export for 10,000+ pages.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -199,7 +295,11 @@ fun HomeScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
 }
 
 @Composable
-private fun HeroCard(onCamera: () -> Unit, onGallery: () -> Unit) {
+private fun HeroCard(
+    onSingleScan: () -> Unit,
+    onBookBatchScan: () -> Unit,
+    onGallery: () -> Unit
+) {
     Column(
         Modifier
             .fillMaxWidth()
@@ -218,37 +318,49 @@ private fun HeroCard(onCamera: () -> Unit, onGallery: () -> Unit) {
             fontWeight = FontWeight.Bold
         )
         Text(
-            "Camera • Auto-crop • Filters • PDF/JPG",
-            style = MaterialTheme.typography.bodyMedium,
+            "Auto-crop • Perspective flatten • Photocopier filters • PDF/JPG",
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
         )
-        Spacer(Modifier.height(18.dp))
-        Row(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                onClick = onCamera,
+                onClick = onSingleScan,
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White.copy(alpha = 0.18f),
+                    containerColor = Color.White.copy(alpha = 0.22f),
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                Icon(AppIcons.Camera, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Open Camera", maxLines = 1, softWrap = false)
+                Icon(AppIcons.Camera, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Single", maxLines = 1, softWrap = false)
             }
-            Spacer(Modifier.width(10.dp))
+            Button(
+                onClick = onBookBatchScan,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.White.copy(alpha = 0.22f),
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                Icon(AppIcons.Ocr, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Batch Book", maxLines = 1, softWrap = false)
+            }
             Button(
                 onClick = onGallery,
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White.copy(alpha = 0.18f),
+                    containerColor = Color.White.copy(alpha = 0.22f),
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                Icon(AppIcons.Gallery, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
+                Icon(AppIcons.Gallery, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
                 Text("Gallery", maxLines = 1, softWrap = false)
             }
         }

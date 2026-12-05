@@ -94,6 +94,62 @@ fun SettingsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
         }
 
         HorizontalDivider(Modifier.padding(vertical = 12.dp))
+        SectionTitle("Camera & Book Scanning")
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Auto-crop & straighten on capture", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Automatically detects page corners, flattens perspective, and straightens text right after shutter.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = s.autoCropOnCapture,
+                onCheckedChange = { vm.updateSettings(s.copy(autoCropOnCapture = it)) }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Auto-capture when steady", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Automatically takes a photo when the document stays steady inside the frame.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = s.autoCapture,
+                onCheckedChange = { vm.updateSettings(s.copy(autoCapture = it)) }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("2-page book spread split by default", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Splits landscape two-page book photos down the center gutter into two separate pages.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = s.bookSplitMode,
+                onCheckedChange = { vm.updateSettings(s.copy(bookSplitMode = it)) }
+            )
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 12.dp))
         SectionTitle("Auto-enhance")
         Row(
             Modifier.fillMaxWidth(),

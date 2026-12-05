@@ -49,6 +49,8 @@ object AutoEnhance {
 
         val range = (hi - lo).toFloat()
         if (range < MIN_RANGE) return src
+        // Already well-leveled (e.g., after scanner cleanup filters) — avoid lifting deep blacks.
+        if (lo <= 6 && hi >= 249) return src
 
         // Gentle levels stretch: map [lo, hi] onto [0, 255] with a small contrast bump
         // and a tiny lift so paper reads clean white without clipping the darks.

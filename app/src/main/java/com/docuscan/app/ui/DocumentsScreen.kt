@@ -66,14 +66,21 @@ fun DocumentsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
     LaunchedEffect(Unit) { vm.refreshDocs() }
 
     var viewing by remember { mutableStateOf<DocRecord?>(null) }
+    var renaming by remember { mutableStateOf<DocRecord?>(null) }
+    var sortBy by remember { mutableStateOf("newest") }
     var query by remember { mutableStateOf("") }
-    val docs = if (query.isBlank()) {
+    val filtered = if (query.isBlank()) {
         vm.docs
     } else {
         val q = query.trim()
         vm.docs.filter {
             it.title.contains(q, ignoreCase = true) || it.searchText.contains(q, ignoreCase = true)
         }
+    }
+    val docs = when (sortBy) {
+        "name" -> filtered.sortedBy { it.title.lowercase() }
+        "pages" -> filtered.sortedByDescending { it.pageCount }
+        else -> filtered
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -90,7 +97,27 @@ fun DocumentsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
             singleLine = true,
             placeholder = { Text("Search titles…") }
         )
-        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth().padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            androidx.compose.material3.FilterChip(
+                selected = sortBy == "newest",
+                onClick = { sortBy = "newest" },
+                label = { Text("Newest") }
+            )
+            androidx.compose.material3.FilterChip(
+                selected = sortBy == "name",
+                onClick = { sortBy = "name" },
+                label = { Text("Name") }
+            )
+            androidx.compose.material3.FilterChip(
+                selected = sortBy == "pages",
+                onClick = { sortBy = "pages" },
+                label = { Text("Pages") }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
         if (docs.isEmpty()) {
             EmptyState(
                 Icons.Default.DateRange,
@@ -109,6 +136,7 @@ fun DocumentsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
                     DocCard(
                         doc = doc,
                         onClick = { viewing = doc },
+                        onRename = { renaming = doc },
                         onDelete = {
                             vm.deleteDoc(doc.id)
                             scope.launch { snackbar.showSnackbar("Document deleted") }
@@ -117,6 +145,31 @@ fun DocumentsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
                 }
             }
         }
+    }
+
+    renaming?.let { doc ->
+        var newName by remember(doc.id) { mutableStateOf(doc.title) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename document") },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    singleLine = true,
+                    label = { Text("Title") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.renameDoc(doc.id, newName)
+                    renaming = null
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renaming = null }) { Text("Cancel") }
+            }
+        )
     }
 
     viewing?.let { doc ->
@@ -143,7 +196,7 @@ fun DocumentsScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun DocCard(doc: DocRecord, onClick: () -> Unit, onDelete: () -> Unit) {
+private fun DocCard(doc: DocRecord, onClick: () -> Unit, onRename: () -> Unit, onDelete: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val fmt = remember { SimpleDateFormat("MMM d, yyyy", Locale.US) }
@@ -189,6 +242,10 @@ private fun DocCard(doc: DocRecord, onClick: () -> Unit, onDelete: () -> Unit) {
                     }
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Rename") }, onClick = {
+                        menu = false
+                        onRename()
+                    })
                     DropdownMenuItem(text = { Text("Share") }, onClick = {
                         menu = false
                         when {

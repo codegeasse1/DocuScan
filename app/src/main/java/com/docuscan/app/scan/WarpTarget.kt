@@ -58,7 +58,7 @@ object WarpTarget {
             h = Math.round(longPx).toInt()
             w = Math.round(longPx * shortOverLong).toInt()
         }
-        return max(1, w) + 1 to max(1, h) + 1
+        return max(2, w) to max(2, h)
     }
 
     /** Legacy pixel-distance heuristic (v3.7.1). */
@@ -67,25 +67,18 @@ object WarpTarget {
         val wBottom = distance(corners[2], corners[3])
         val hLeft = distance(corners[0], corners[3])
         val hRight = distance(corners[1], corners[2])
-        val w = max(1, Math.round(max(wTop, wBottom)).toInt() + 1)
-        val h = max(1, Math.round(max(hLeft, hRight)).toInt() + 1)
+        val w = max(2, Math.round(max(wTop, wBottom)).toInt())
+        val h = max(2, Math.round(max(hLeft, hRight)).toInt())
         return w to h
     }
 
     /**
-     * AUTO output sizing for a manually/automatically selected document quad.
+     * AUTO output sizing for a document quadrilateral.
      *
-     * The destination rectangle must have roughly the same aspect ratio as the
-     * selected quadrilateral. A previous projective-aspect implementation could
-     * return a wildly different ratio for ordinary phone photos (for example
-     * ~0.3 for a ~0.7 portrait page), which made the perspective warp squeeze
-     * the final scan horizontally even though the crop overlay looked correct.
-     *
-     * OpenCV's standard scanner pipeline uses the measured top/bottom and
-     * left/right edge lengths to choose the warp canvas. We do the same here,
-     * using the mean edge lengths for stability and the longest side for output
-     * resolution. The homography still performs the actual perspective
-     * correction; this function only chooses the destination canvas shape.
+     * Uses regularized Zhang & He (2006) projective aspect-ratio estimation so a page
+     * photographed at an angle recovers its true rectangular proportions (not squashed
+     * by foreshortening), while bounding focal length and clamping against extreme
+     * degenerate ratios so slightly noisy corners never produce a ribbon-shaped warp.
      */
     private fun computeWarpTargetSizeProjective(
         corners: Array<android.graphics.PointF>,
@@ -102,11 +95,23 @@ object WarpTarget {
             return computeWarpTargetSize(corners)
         }
 
-        // Keep AUTO tied to the geometry the user can actually see. This also
-        // avoids an accidental portrait/landscape flip when detection is skewed.
-        val longPx = max(meanW, meanH)
-        val aspect = (meanW / meanH).coerceIn(0.05, 20.0)
-        val landscape = meanW >= meanH
+        val heuristicAspect = (meanW / meanH).coerceIn(0.25, 4.0)
+        val projective = estimateProjectiveAspectRatio(corners, srcWidth, srcHeight)
+        val aspect = if (projective != null && projective.isFinite()) {
+            // Keep projective estimate within reasonable physical bounds relative to the
+            // observed quad so slight manual placement noise stays predictable.
+            projective.coerceIn(
+                max(0.32, heuristicAspect * 0.58),
+                minOf(3.10, heuristicAspect * 1.72)
+            )
+        } else {
+            heuristicAspect
+        }
+
+        // Preserve maximum detail along the longest observed edge, and scale up slightly if
+        // heavy foreshortening compressed one axis so text resolution isn't lost.
+        val longPx = max(max(wTop, wBottom), max(hLeft, hRight))
+        val landscape = aspect >= 1.0
         val outW: Int
         val outH: Int
         if (landscape) {
@@ -116,13 +121,14 @@ object WarpTarget {
             outH = Math.round(longPx).toInt()
             outW = Math.round(longPx * aspect).toInt()
         }
-        return max(2, outW + 1) to max(2, outH + 1)
+        return max(2, outW) to max(2, outH)
     }
 
     /**
-     * Zhang & He (2006) closed-form estimate of the true W/H ratio of the
+     * Regularized Zhang & He (2006) closed-form estimate of the true W/H ratio of the
      * rectangle whose perspective projection is given by the four corners.
-     * Returns null when degenerate.
+     * Bounds camera focal length to realistic smartphone optics so nearly-parallel
+     * edges smoothly converge to the Euclidean width/height ratio without blowing up.
      */
     fun estimateProjectiveAspectRatio(corners: Array<android.graphics.PointF>, srcWidth: Int, srcHeight: Int): Double? {
         if (corners.size != 4 || srcWidth <= 0 || srcHeight <= 0) return null
@@ -148,12 +154,17 @@ object WarpTarget {
         val n3y = k3 * p3[1] - p0[1]
         val n3z = k3 - 1.0
 
-        if (Math.abs(n2z) < 1e-6 || Math.abs(n3z) < 1e-6) return null
+        val maxDim = max(srcWidth, srcHeight).toDouble()
+        val fMin = maxDim * 0.65
+        val fMax = maxDim * 2.40
+        val fDefault = maxDim * 1.18
 
-        var fSquared = -(n2x * n3x + n2y * n3y) / (n2z * n3z)
-        if (!fSquared.isFinite() || fSquared <= 0.0) {
-            val f = max(srcWidth, srcHeight).toDouble()
-            fSquared = f * f
+        var fSquared = fDefault * fDefault
+        if (Math.abs(n2z) > 0.025 && Math.abs(n3z) > 0.025) {
+            val rawF2 = -(n2x * n3x + n2y * n3y) / (n2z * n3z)
+            if (rawF2.isFinite() && rawF2 in (fMin * fMin)..(fMax * fMax)) {
+                fSquared = rawF2
+            }
         }
 
         val num = n2x * n2x + n2y * n2y + n2z * n2z * fSquared

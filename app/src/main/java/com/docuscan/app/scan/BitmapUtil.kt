@@ -35,8 +35,19 @@ object BitmapUtil {
         return Bitmap.createBitmap(src, left, top, w, h)
     }
 
-    /** Perspective warp: map the four corners (TL,TR,BR,BL in bitmap coords) onto a target rectangle. */
+    /**
+     * High-precision perspective warp mapping the four corners (TL,TR,BR,BL in bitmap coords)
+     * onto an upright rectangle [outW x outH]. Uses OpenCV double-precision homography with
+     * cubic/linear resampling when available, falling back to Android Matrix.setPolyToPoly.
+     */
     fun perspectiveWarp(src: Bitmap, quad: List<android.graphics.PointF>, outW: Int = src.width, outH: Int = src.height): Bitmap {
+        if (quad.size != 4) return src
+        val targetW = outW.coerceAtLeast(2)
+        val targetH = outH.coerceAtLeast(2)
+        if (Cleanup.ensureLoaded()) {
+            val warped = Cleanup.warpPerspective(src, quad, targetW, targetH)
+            if (warped != null) return warped
+        }
         val srcPts = floatArrayOf(
             quad[0].x, quad[0].y,
             quad[1].x, quad[1].y,
@@ -45,19 +56,36 @@ object BitmapUtil {
         )
         val dstPts = floatArrayOf(
             0f, 0f,
-            outW.toFloat(), 0f,
-            outW.toFloat(), outH.toFloat(),
-            0f, outH.toFloat()
+            targetW.toFloat(), 0f,
+            targetW.toFloat(), targetH.toFloat(),
+            0f, targetH.toFloat()
         )
         val m = Matrix()
         if (!m.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) {
             return crop(src, boundingRect(quad, src.width, src.height))
         }
-        val out = Bitmap.createBitmap(outW.coerceAtLeast(1), outH.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(out)
         c.drawColor(android.graphics.Color.WHITE)
         c.drawBitmap(src, m, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG))
         return out
+    }
+
+    /**
+     * Splits a two-page open book spread into Left and Right pages, with a small
+     * center gutter overlap so inner-margin text is never clipped.
+     */
+    fun splitBookSpread(src: Bitmap, overlapFraction: Float = 0.015f): Pair<Bitmap, Bitmap> {
+        val w = src.width
+        val h = src.height
+        val overlap = (w * overlapFraction).toInt().coerceAtLeast(0)
+        val mid = w / 2
+        val leftW = (mid + overlap).coerceIn(1, w)
+        val rightStart = (mid - overlap).coerceIn(0, w - 1)
+        val rightW = (w - rightStart).coerceAtLeast(1)
+        val left = Bitmap.createBitmap(src, 0, 0, leftW, h)
+        val right = Bitmap.createBitmap(src, rightStart, 0, rightW, h)
+        return left to right
     }
 
     /** Downscale to fit within maxW x maxH (preserving aspect); no-op when already smaller. */
