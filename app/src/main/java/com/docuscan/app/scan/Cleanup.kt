@@ -355,7 +355,7 @@ object Cleanup {
                 Size(kMorph.toDouble(), kMorph.toDouble())
             )
             try {
-                Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, new Scalar(Double.MAX_VALUE))
+                Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Scalar(Double.MAX_VALUE))
             } finally {
                 kernel.release()
             }
@@ -910,7 +910,7 @@ object Cleanup {
             // stay unbroken even when text or tables sit close to the margins.
             val textK = max(7, min(imgW, imgH) / 65).let { if (it % 2 == 0) it + 1 else it }
             val textKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(textK.toDouble(), textK.toDouble()))
-            Imgproc.morphologyEx(normalized, textSuppressed, Imgproc.MORPH_CLOSE, textKernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, new Scalar(Double.MAX_VALUE))
+            Imgproc.morphologyEx(normalized, textSuppressed, Imgproc.MORPH_CLOSE, textKernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Scalar(Double.MAX_VALUE))
             textKernel.release()
             Imgproc.GaussianBlur(textSuppressed, textSuppressed, Size(5.0, 5.0), 0.0)
 
