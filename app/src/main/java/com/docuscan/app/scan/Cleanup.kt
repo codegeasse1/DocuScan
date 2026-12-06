@@ -6,6 +6,7 @@ import org.opencv.android.Utils
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
@@ -355,7 +356,7 @@ object Cleanup {
                 Size(kMorph.toDouble(), kMorph.toDouble())
             )
             try {
-                Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Scalar(Double.MAX_VALUE))
+                Imgproc.morphologyEx(small, closed, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Imgproc.morphologyDefaultBorderValue())
             } finally {
                 kernel.release()
             }
@@ -893,6 +894,8 @@ object Cleanup {
         val closed = Mat()
         val binaryEdges = Mat()
         val binaryEdgesInv = Mat()
+        val gradBin = Mat()
+        val paperEdges = Mat()
 
         try {
             Utils.bitmapToMat(bitmap, rgba)
@@ -908,9 +911,9 @@ object Cleanup {
 
             // Suppress interior dark text strokes via morphological closing so page contours
             // stay unbroken even when text or tables sit close to the margins.
-            val textK = max(7, min(imgW, imgH) / 65).let { if (it % 2 == 0) it + 1 else it }
+            val textK = max(9, min(imgW, imgH) / 52).let { if (it % 2 == 0) it + 1 else it }
             val textKernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(textK.toDouble(), textK.toDouble()))
-            Imgproc.morphologyEx(normalized, textSuppressed, Imgproc.MORPH_CLOSE, textKernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Scalar(Double.MAX_VALUE))
+            Imgproc.morphologyEx(normalized, textSuppressed, Imgproc.MORPH_CLOSE, textKernel, Point(-1.0, -1.0), 1, Core.BORDER_REPLICATE, Imgproc.morphologyDefaultBorderValue())
             textKernel.release()
             Imgproc.GaussianBlur(textSuppressed, textSuppressed, Size(5.0, 5.0), 0.0)
 
@@ -918,28 +921,49 @@ object Cleanup {
             computeMultiChannelGradMag(labChannels, gradMag)
 
             val meanValue = Core.mean(gray).`val`[0]
-            Imgproc.Canny(gray, edges, max(8.0, 0.50 * meanValue), min(255.0, max(42.0, 1.40 * meanValue)))
+            Imgproc.Canny(gray, edges, max(8.0, 0.45 * meanValue), min(255.0, max(38.0, 1.35 * meanValue)))
             edgesAdaptive(textSuppressed, edgesSuppressed)
             Core.bitwise_or(edges, edgesSuppressed, edgesAlt)
 
             // Color/gradient edges from Lab channels
             val gradMean = Core.mean(gradMag).`val`[0]
-            Imgproc.Canny(gradMag, colorEdges, max(12.0, gradMean * 0.9), min(255.0, max(50.0, gradMean * 2.5)))
+            Imgproc.Canny(gradMag, colorEdges, max(10.0, gradMean * 0.8), min(255.0, max(45.0, gradMean * 2.3)))
 
             Imgproc.threshold(textSuppressed, threshold, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
             Imgproc.threshold(textSuppressed, thresholdInv, 0.0, 255.0, Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
 
-            val k = max(5, min(imgW, imgH) / 45).let { if (it % 2 == 0) it + 1 else it }
+            val k = max(5, min(imgW, imgH) / 55).let { if (it % 2 == 0) it + 1 else it }
             val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(k.toDouble(), k.toDouble()))
             Imgproc.morphologyEx(edgesAlt, closed, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.morphologyEx(threshold, threshold, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.morphologyEx(thresholdInv, thresholdInv, Imgproc.MORPH_CLOSE, kernel)
             kernel.release()
 
+            // Zero outer 1px border so pages touching the image frame still produce closed contours.
+            zeroBorder(threshold)
+            zeroBorder(thresholdInv)
             Imgproc.Canny(threshold, binaryEdges, 30.0, 120.0)
             Imgproc.Canny(thresholdInv, binaryEdgesInv, 30.0, 120.0)
 
-            val maps = listOf(edgesSuppressed, edgesAlt, closed, colorEdges, binaryEdges, binaryEdgesInv)
+            // Gradient-magnitude Otsu map catches low-contrast boundaries where intensity Canny drops.
+            Imgproc.threshold(gradMag, gradBin, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+            val gk = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+            Imgproc.morphologyEx(gradBin, gradBin, Imgproc.MORPH_CLOSE, gk)
+            gk.release()
+            zeroBorder(gradBin)
+
+            val hasPaperMask = buildPaperMaskEdges(labChannels, paperEdges, imgW, imgH)
+
+            val maps = buildList {
+                if (hasPaperMask) add(paperEdges)
+                add(edgesSuppressed)
+                add(edgesAlt)
+                add(closed)
+                add(colorEdges)
+                add(gradBin)
+                add(binaryEdges)
+                add(binaryEdgesInv)
+            }
 
             data class QuadCandidate(
                 val quad: Array<Point>,
@@ -950,61 +974,99 @@ object Cleanup {
             val imgArea = imgW * imgH.toDouble()
             val candidates = mutableListOf<QuadCandidate>()
 
+            fun evaluatePolygon(pts: Array<Point>, mapIndex: Int, edgeMap: Mat) {
+                val convexMat = MatOfPoint(*pts)
+                val convex = Imgproc.isContourConvex(convexMat)
+                convexMat.release()
+                if (!convex) return
+
+                val quad = sortPointsRobust(pts)
+                if (!quadIsUsable(quad, imgW, imgH)) return
+
+                val areaRatio = quadArea(quad) / imgArea
+                if (areaRatio < 0.04 || areaRatio > 0.992) return
+
+                val rectangularity = rectangularityScore(quad)
+                val edgeSupport = quadEdgeSupport(quad, edgeMap)
+                val gradSupport = quadEdgeSupport(quad, colorEdges)
+                val combinedSupport = max(edgeSupport, gradSupport * 0.95)
+                val parallelism = quadParallelismScore(quad)
+                val perspectiveConsistency = perspectiveConsistencyScore(quad)
+                val frameContact = edgeContactScore(quad, imgW, imgH)
+
+                if (combinedSupport < 0.22 || parallelism < 0.35) return
+
+                val baseScore =
+                    areaRatio.coerceIn(0.0, 1.0) * 0.30 +
+                    rectangularity * 0.18 +
+                    combinedSupport * 0.28 +
+                    parallelism * 0.10 +
+                    perspectiveConsistency * 0.10 +
+                    frameContact * 0.02 +
+                    quadCenterScore(quad, imgW, imgH) * 0.02
+
+                candidates += QuadCandidate(quad, baseScore, mapIndex)
+            }
+
             for ((mapIndex, edgeMap) in maps.withIndex()) {
                 val contours = mutableListOf<MatOfPoint>()
                 val hierarchy = Mat()
                 try {
-                    Imgproc.findContours(edgeMap, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+                    // Use RETR_LIST (not RETR_EXTERNAL) so a desk/shadow contour touching the
+                    // frame border never hides the inner document page contour!
+                    Imgproc.findContours(edgeMap, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
 
-                    for (contour in contours) {
-                        val area = Imgproc.contourArea(contour)
-                        if (area < imgArea * 0.04) continue
+                    val sortedContours = contours
+                        .map { it to Imgproc.contourArea(it) }
+                        .filter { (_, area) -> area >= imgArea * 0.04 && area <= imgArea * 0.992 }
+                        .sortedByDescending { it.second }
+                        .take(18)
 
-                        val curve = MatOfPoint2f(*contour.toArray())
+                    for ((contour, _) in sortedContours) {
+                        val contourPts = contour.toArray()
+                        val curve = MatOfPoint2f(*contourPts)
+                        val hullIdx = MatOfInt()
                         try {
                             val perimeter = Imgproc.arcLength(curve, true)
-                            for (epsilon in doubleArrayOf(0.008, 0.014, 0.020, 0.028, 0.036)) {
+                            for (epsilon in doubleArrayOf(0.008, 0.015, 0.024, 0.036)) {
                                 val approx = MatOfPoint2f()
                                 try {
                                     Imgproc.approxPolyDP(curve, approx, perimeter * epsilon, true)
-                                    if (approx.total() != 4L) continue
-
-                                    val ap = approx.toArray()
-                                    val convexMat = MatOfPoint(*ap)
-                                    val convex = Imgproc.isContourConvex(convexMat)
-                                    convexMat.release()
-                                    if (!convex) continue
-
-                                    val quad = sortPointsRobust(ap)
-                                    if (!quadIsUsable(quad, imgW, imgH)) continue
-
-                                    val areaNorm = (quadArea(quad) / imgArea).coerceIn(0.0, 1.0)
-                                    val rectangularity = rectangularityScore(quad)
-                                    val edgeSupport = quadEdgeSupport(quad, edgeMap)
-                                    val gradSupport = quadEdgeSupport(quad, colorEdges)
-                                    val combinedSupport = max(edgeSupport, gradSupport * 0.95)
-                                    val parallelism = quadParallelismScore(quad)
-                                    val perspectiveConsistency = perspectiveConsistencyScore(quad)
-                                    val frameContact = edgeContactScore(quad, imgW, imgH)
-
-                                    if (combinedSupport < 0.25 || parallelism < 0.35) continue
-
-                                    val baseScore =
-                                        areaNorm * 0.30 +
-                                        rectangularity * 0.18 +
-                                        combinedSupport * 0.27 +
-                                        parallelism * 0.10 +
-                                        perspectiveConsistency * 0.10 +
-                                        frameContact * 0.03 +
-                                        quadCenterScore(quad, imgW, imgH) * 0.02
-
-                                    candidates += QuadCandidate(quad, baseScore, mapIndex)
+                                    if (approx.total() == 4L) {
+                                        evaluatePolygon(approx.toArray(), mapIndex, edgeMap)
+                                    }
                                 } finally {
                                     approx.release()
                                 }
                             }
+
+                            // Also approximate the convex hull so fingers, shadows, or small
+                            // edge dents on a page edge still produce a crisp 4-corner quad!
+                            Imgproc.convexHull(contour, hullIdx)
+                            val idxArr = hullIdx.toArray()
+                            if (idxArr.size >= 4) {
+                                val hullPts = Array(idxArr.size) { kIdx -> contourPts[idxArr[kIdx]] }
+                                val hullCurve = MatOfPoint2f(*hullPts)
+                                try {
+                                    val hullPerim = Imgproc.arcLength(hullCurve, true)
+                                    for (epsilon in doubleArrayOf(0.012, 0.022, 0.035)) {
+                                        val approx = MatOfPoint2f()
+                                        try {
+                                            Imgproc.approxPolyDP(hullCurve, approx, hullPerim * epsilon, true)
+                                            if (approx.total() == 4L) {
+                                                evaluatePolygon(approx.toArray(), mapIndex, edgeMap)
+                                            }
+                                        } finally {
+                                            approx.release()
+                                        }
+                                    }
+                                } finally {
+                                    hullCurve.release()
+                                }
+                            }
                         } finally {
                             curve.release()
+                            hullIdx.release()
                         }
                     }
                 } finally {
@@ -1013,18 +1075,24 @@ object Cleanup {
                 }
             }
 
-            // Also run Hough line quad detection as a first-class candidate on key maps
-            // so partially shadowed/rounded corners still compete cleanly.
-            for ((idx, map) in listOf(edgesSuppressed, colorEdges, edgesAlt).withIndex()) {
-                val hq = detectQuadFromHoughLines(map, imgW, imgH)
+            // Also run collinear-merged Hough line quad detection as a first-class candidate
+            // so partially occluded/shadowed corners or near-frame pages still compete cleanly.
+            val houghMaps = buildList {
+                if (hasPaperMask) add(paperEdges)
+                add(edgesSuppressed)
+                add(colorEdges)
+                add(edgesAlt)
+            }
+            for ((idx, map) in houghMaps.withIndex()) {
+                val hq = detectQuadFromHoughLines(map, imgW, imgH, gradMag)
                 if (hq != null) {
                     val areaNorm = (quadArea(hq) / imgArea).coerceIn(0.0, 1.0)
                     val score = areaNorm * 0.30 +
                         rectangularityScore(hq) * 0.18 +
-                        quadEdgeSupport(hq, map) * 0.27 +
+                        max(quadEdgeSupport(hq, map), quadEdgeSupport(hq, colorEdges)) * 0.28 +
                         quadParallelismScore(hq) * 0.10 +
                         perspectiveConsistencyScore(hq) * 0.10 +
-                        0.05
+                        0.04
                     candidates += QuadCandidate(hq, score, maps.size + idx)
                 }
             }
@@ -1039,7 +1107,7 @@ object Cleanup {
                         agreeingMaps += other.mapIndex
                     }
                 }
-                val mapConsensus = (agreeingMaps.size.toDouble() / maps.size).coerceIn(0.0, 1.0)
+                val mapConsensus = (agreeingMaps.size.toDouble() / maps.size.coerceAtLeast(1)).coerceIn(0.0, 1.0)
                 val score = candidate.baseScore + mapConsensus * 0.18
 
                 if (score > bestScore) {
@@ -1048,10 +1116,10 @@ object Cleanup {
                 }
             }
 
-            var finalQuad = if (bestQuad != null && bestScore >= 0.42) bestQuad else null
+            var finalQuad = if (bestQuad != null && bestScore >= 0.40) bestQuad else null
             if (finalQuad == null) {
                 for (map in listOf(edgesAlt, closed, colorEdges, edges, binaryEdges, binaryEdgesInv)) {
-                    val q = detectQuadFromHoughLines(map, imgW, imgH)
+                    val q = detectQuadFromHoughLines(map, imgW, imgH, gradMag)
                     if (q != null) {
                         finalQuad = q
                         break
@@ -1070,7 +1138,108 @@ object Cleanup {
             gray.release(); textSuppressed.release(); normalized.release(); gradMag.release()
             edges.release(); edgesSuppressed.release(); edgesAlt.release(); colorEdges.release()
             threshold.release(); thresholdInv.release(); closed.release()
-            binaryEdges.release(); binaryEdgesInv.release()
+            binaryEdges.release(); binaryEdgesInv.release(); gradBin.release(); paperEdges.release()
+        }
+    }
+
+    private fun zeroBorder(mat: Mat) {
+        if (mat.cols() < 4 || mat.rows() < 4) return
+        Imgproc.rectangle(
+            mat,
+            Point(0.0, 0.0),
+            Point((mat.cols() - 1).toDouble(), (mat.rows() - 1).toDouble()),
+            Scalar(0.0),
+            2
+        )
+    }
+
+    /**
+     * Foreground-paper vs background segmentation in Lab space.
+     * Isolates a document sheet cleanly even on textured wood, marble, or patterned desks.
+     */
+    private fun buildPaperMaskEdges(labChannels: List<Mat>, outEdges: Mat, imgW: Int, imgH: Int): Boolean {
+        if (labChannels.size < 3 || imgW < 32 || imgH < 32) return false
+        val n = imgW * imgH
+        val lb = ByteArray(n)
+        val ab = ByteArray(n)
+        val bb = ByteArray(n)
+        labChannels[0].get(0, 0, lb)
+        labChannels[1].get(0, 0, ab)
+        labChannels[2].get(0, 0, bb)
+
+        // Sample outer 6% ring as background reference and bright 75th-percentile center as paper reference.
+        var bgL = 0.0; var bgA = 0.0; var bgB = 0.0; var bgCnt = 0
+        val borderX = max(2, (imgW * 0.06).toInt())
+        val borderY = max(2, (imgH * 0.06).toInt())
+        for (y in 0 until imgH step 3) {
+            val row = y * imgW
+            for (x in 0 until imgW step 3) {
+                if (x < borderX || x >= imgW - borderX || y < borderY || y >= imgH - borderY) {
+                    val idx = row + x
+                    bgL += (lb[idx].toInt() and 0xFF)
+                    bgA += (ab[idx].toInt() and 0xFF)
+                    bgB += (bb[idx].toInt() and 0xFF)
+                    bgCnt++
+                }
+            }
+        }
+        if (bgCnt < 16) return false
+        bgL /= bgCnt; bgA /= bgCnt; bgB /= bgCnt
+
+        // Collect center samples and pick top 45% brightest (representing paper rather than black text).
+        val cSamples = ArrayList<Triple<Int, Int, Int>>(512)
+        val x0 = (imgW * 0.30).toInt(); val x1 = (imgW * 0.70).toInt()
+        val y0 = (imgH * 0.30).toInt(); val y1 = (imgH * 0.70).toInt()
+        for (y in y0 until y1 step 4) {
+            val row = y * imgW
+            for (x in x0 until x1 step 4) {
+                val idx = row + x
+                cSamples.add(Triple(lb[idx].toInt() and 0xFF, ab[idx].toInt() and 0xFF, bb[idx].toInt() and 0xFF))
+            }
+        }
+        if (cSamples.size < 16) return false
+        cSamples.sortBy { it.first }
+        val startBright = (cSamples.size * 0.55).toInt()
+        var pL = 0.0; var pA = 0.0; var pB = 0.0
+        val pCnt = cSamples.size - startBright
+        for (i in startBright until cSamples.size) {
+            pL += cSamples[i].first
+            pA += cSamples[i].second
+            pB += cSamples[i].third
+        }
+        pL /= pCnt; pA /= pCnt; pB /= pCnt
+
+        val sep = Math.hypot(pL - bgL, Math.hypot(pA - bgA, pB - bgB))
+        if (sep < 14.0) return false
+
+        val scoreBytes = ByteArray(n)
+        for (i in 0 until n) {
+            val l = (lb[i].toInt() and 0xFF).toDouble()
+            val a = (ab[i].toInt() and 0xFF).toDouble()
+            val b = (bb[i].toInt() and 0xFF).toDouble()
+            val dPaper = (l - pL) * (l - pL) + 1.5 * ((a - pA) * (a - pA) + (b - pB) * (b - pB))
+            val dBg = (l - bgL) * (l - bgL) + 1.5 * ((a - bgA) * (a - bgA) + (b - bgB) * (b - bgB))
+            val v = (128.0 + (Math.sqrt(dBg) - Math.sqrt(dPaper)) * 2.2).coerceIn(0.0, 255.0)
+            scoreBytes[i] = v.toInt().toByte()
+        }
+
+        val mask = Mat(imgH, imgW, CvType.CV_8UC1)
+        try {
+            mask.put(0, 0, scoreBytes)
+            Imgproc.threshold(mask, mask, 0.0, 255.0, Imgproc.THRESH_BINARY + Imgproc.THRESH_OTSU)
+            val kClose = max(9, min(imgW, imgH) / 40).let { if (it % 2 == 0) it + 1 else it }
+            val kc = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kClose.toDouble(), kClose.toDouble()))
+            Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, kc)
+            kc.release()
+            val kOpen = max(5, min(imgW, imgH) / 80).let { if (it % 2 == 0) it + 1 else it }
+            val ko = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kOpen.toDouble(), kOpen.toDouble()))
+            Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, ko)
+            ko.release()
+            zeroBorder(mask)
+            Imgproc.Canny(mask, outEdges, 30.0, 120.0)
+            return true
+        } finally {
+            mask.release()
         }
     }
 
@@ -1115,8 +1284,14 @@ object Cleanup {
         imgH: Int
     ): Array<Point> {
         val minDim = min(imgW, imgH).toDouble()
-        val band = max(6, (minDim * 0.028).toInt())
+        val band = max(8, (minDim * 0.045).toInt())
         val fittedLines = arrayOfNulls<DoubleArray>(4)
+
+        val totalPx = imgW * imgH
+        val gradBuf = ByteArray(totalPx)
+        val edgeBuf = ByteArray(totalPx)
+        gradMag.get(0, 0, gradBuf)
+        edgeMap.get(0, 0, edgeBuf)
 
         for (edgeIdx in 0..3) {
             val a = coarse[edgeIdx]
@@ -1128,11 +1303,10 @@ object Cleanup {
 
             val ux = dx / len
             val uy = dy / len
-            // Normal perpendicular to the edge
             val nx = -uy
             val ny = ux
 
-            val samples = max(24, min(64, (len / 8.0).toInt()))
+            val samples = max(28, min(72, (len / 7.0).toInt()))
             val pts = mutableListOf<Point>()
 
             for (s in 0 until samples) {
@@ -1147,10 +1321,11 @@ object Cleanup {
                     val px = (sx + nx * d).toInt()
                     val py = (sy + ny * d).toInt()
                     if (px !in 0 until imgW || py !in 0 until imgH) continue
-                    val g = gradMag.get(py, px)?.getOrNull(0) ?: 0.0
-                    val e = edgeMap.get(py, px)?.getOrNull(0) ?: 0.0
-                    val score = g + (if (e > 0.0) 35.0 else 0.0) - abs(d) * 1.1
-                    if (score > bestVal && g >= 14.0) {
+                    val idx = py * imgW + px
+                    val g = (gradBuf[idx].toInt() and 0xFF).toDouble()
+                    val e = (edgeBuf[idx].toInt() and 0xFF).toDouble()
+                    val score = g + (if (e > 0.0) 40.0 else 0.0) - abs(d) * 0.9
+                    if (score > bestVal && (g >= 12.0 || e > 0.0)) {
                         bestVal = score
                         bestPt = Point(px.toDouble(), py.toDouble())
                     }
@@ -1169,10 +1344,9 @@ object Cleanup {
                     val vy = v[1].toDouble()
                     val x0 = v[2].toDouble()
                     val y0 = v[3].toDouble()
-                    // Reject if fitted line deviates > 10° from coarse edge direction.
                     val dot = abs(vx * ux + vy * uy).coerceIn(0.0, 1.0)
                     val devDeg = Math.toDegrees(Math.acos(dot))
-                    if (devDeg <= 10.0) {
+                    if (devDeg <= 12.0) {
                         fittedLines[edgeIdx] = doubleArrayOf(x0 - vx * 2000.0, y0 - vy * 2000.0, x0 + vx * 2000.0, y0 + vy * 2000.0)
                     }
                 } finally {
@@ -1200,7 +1374,7 @@ object Cleanup {
             clampPoint(br, imgW, imgH),
             clampPoint(bl, imgW, imgH)
         )
-        val maxShift = minDim * 0.075
+        val maxShift = minDim * 0.14
         for (i in 0..3) {
             if (distance(candidate[i], coarse[i]) > maxShift) return coarse
         }
@@ -1358,12 +1532,12 @@ object Cleanup {
         }
     }
 
-    private fun detectQuadFromHoughLines(edges: Mat, imgW: Int, imgH: Int): Array<Point>? {
+    private fun detectQuadFromHoughLines(edges: Mat, imgW: Int, imgH: Int, gradMag: Mat? = null): Array<Point>? {
         val lines = Mat()
         try {
             val minDim = min(imgW, imgH).toDouble()
-            val minLineLength = max(35, (minDim * 0.14).toInt())
-            val threshold = max(28, (minDim * 0.055).toInt())
+            val minLineLength = max(28, (minDim * 0.11).toInt())
+            val threshold = max(24, (minDim * 0.045).toInt())
             Imgproc.HoughLinesP(
                 edges,
                 lines,
@@ -1371,7 +1545,7 @@ object Cleanup {
                 Math.PI / 180.0,
                 threshold,
                 minLineLength.toDouble(),
-                max(12.0, minDim * 0.018)
+                max(14.0, minDim * 0.025)
             )
             if (lines.rows() < 4) return null
 
@@ -1403,8 +1577,6 @@ object Cleanup {
 
             if (all.size < 4) return null
 
-            val strongest = all.sortedByDescending { it.length }.take(28)
-
             fun angleDelta(a: Double, b: Double): Double {
                 var d = abs(a - b)
                 if (d > 90.0) d = 180.0 - d
@@ -1418,6 +1590,54 @@ object Cleanup {
                 return abs((b.mx - a.mx) * nx + (b.my - a.my) * ny)
             }
 
+            // Merge collinear broken edge segments so shadowed/dashed borders become full page edges.
+            val sortedRaw = all.sortedByDescending { it.length }
+            val merged = mutableListOf<HLine>()
+            val used = BooleanArray(sortedRaw.size)
+            val perpTol = max(8.0, minDim * 0.018)
+            for (i in sortedRaw.indices) {
+                if (used[i]) continue
+                used[i] = true
+                var cur = sortedRaw[i]
+                val rad = Math.toRadians(cur.angle)
+                val ux = Math.cos(rad)
+                val uy = Math.sin(rad)
+                var minProj = (cur.raw[0] - cur.mx) * ux + (cur.raw[1] - cur.my) * uy
+                var maxProj = (cur.raw[2] - cur.mx) * ux + (cur.raw[3] - cur.my) * uy
+                if (minProj > maxProj) { val tmp = minProj; minProj = maxProj; maxProj = tmp }
+                var totalLen = cur.length
+
+                for (j in i + 1 until sortedRaw.size) {
+                    if (used[j]) continue
+                    val other = sortedRaw[j]
+                    if (angleDelta(cur.angle, other.angle) <= 4.5 && separation(cur, other) <= perpTol) {
+                        val p0 = (other.raw[0] - cur.mx) * ux + (other.raw[1] - cur.my) * uy
+                        val p1 = (other.raw[2] - cur.mx) * ux + (other.raw[3] - cur.my) * uy
+                        val lo = min(p0, p1)
+                        val hi = max(p0, p1)
+                        if (lo <= maxProj + minDim * 0.14 && hi >= minProj - minDim * 0.14) {
+                            minProj = min(minProj, lo)
+                            maxProj = max(maxProj, hi)
+                            totalLen += other.length
+                            used[j] = true
+                        }
+                    }
+                }
+                val x1 = cur.mx + ux * minProj
+                val y1 = cur.my + uy * minProj
+                val x2 = cur.mx + ux * maxProj
+                val y2 = cur.my + uy * maxProj
+                merged += HLine(
+                    doubleArrayOf(x1, y1, x2, y2),
+                    cur.angle,
+                    Math.hypot(x2 - x1, y2 - y1),
+                    (x1 + x2) * 0.5,
+                    (y1 + y2) * 0.5
+                )
+            }
+
+            val strongest = merged.sortedByDescending { it.length }.take(34)
+
             var best: Array<Point>? = null
             var bestScore = -1.0
 
@@ -1426,8 +1646,8 @@ object Cleanup {
                     val a = strongest[i]
                     val b = strongest[j]
                     val parallelA = angleDelta(a.angle, b.angle)
-                    if (parallelA > 14.0) continue
-                    if (separation(a, b) < minDim * 0.12) continue
+                    if (parallelA > 16.0) continue
+                    if (separation(a, b) < minDim * 0.14) continue
 
                     for (k in strongest.indices) {
                         if (k == i || k == j) continue
@@ -1435,13 +1655,13 @@ object Cleanup {
                             if (l == i || l == j) continue
                             val c = strongest[k]
                             val d = strongest[l]
-                            if (angleDelta(c.angle, d.angle) > 14.0) continue
+                            if (angleDelta(c.angle, d.angle) > 16.0) continue
 
                             val cross1 = angleDelta(a.angle, c.angle)
                             val cross2 = angleDelta(a.angle, d.angle)
-                            if (cross1 < 62.0 || cross1 > 118.0) continue
-                            if (cross2 < 62.0 || cross2 > 118.0) continue
-                            if (separation(c, d) < minDim * 0.12) continue
+                            if (cross1 < 60.0 || cross1 > 120.0) continue
+                            if (cross2 < 60.0 || cross2 > 120.0) continue
+                            if (separation(c, d) < minDim * 0.14) continue
 
                             val tl = lineIntersection(a.raw, c.raw) ?: continue
                             val tr = lineIntersection(a.raw, d.raw) ?: continue
@@ -1464,16 +1684,19 @@ object Cleanup {
                             val rect = rectangularityScore(quad)
                             val parallel = quadParallelismScore(quad)
                             val perspective = perspectiveConsistencyScore(quad)
+                            val edgeSupport = quadEdgeSupport(quad, edges)
+                            val gradSupport = if (gradMag != null) quadEdgeSupport(quad, gradMag) else edgeSupport
                             val lineStrength =
                                 (a.length + b.length + c.length + d.length) /
                                     (4.0 * Math.hypot(imgW.toDouble(), imgH.toDouble()))
 
                             val score =
-                                areaNorm.coerceIn(0.0, 1.0) * 0.28 +
-                                rect * 0.20 +
-                                parallel * 0.18 +
-                                perspective * 0.14 +
-                                lineStrength.coerceIn(0.0, 1.0) * 0.20
+                                areaNorm.coerceIn(0.0, 1.0) * 0.26 +
+                                rect * 0.18 +
+                                parallel * 0.14 +
+                                perspective * 0.10 +
+                                max(edgeSupport, gradSupport * 0.9) * 0.18 +
+                                lineStrength.coerceIn(0.0, 1.0) * 0.14
 
                             if (score > bestScore) {
                                 bestScore = score
@@ -1484,7 +1707,7 @@ object Cleanup {
                 }
             }
 
-            return if (bestScore >= 0.48) best else null
+            return if (bestScore >= 0.44) best else null
         } finally {
             lines.release()
         }

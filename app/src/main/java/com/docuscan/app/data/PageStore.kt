@@ -51,7 +51,53 @@ class PageStore(context: Context) {
     }
 
     private fun pageFile(id: Long): File = File(dir, "page_$id.jpg")
+    private fun rawFile(id: Long): File = File(dir, "raw_$id.jpg")
     private fun thumbFile(id: Long): File = File(dir, "thumb_$id.jpg")
+
+    fun hasRaw(id: Long): Boolean = rawFile(id).exists()
+
+    fun saveRawBitmap(id: Long, bitmap: Bitmap) {
+        val rf = rawFile(id)
+        val tmp = File(dir, "raw_$id.tmp")
+        tmp.outputStream().buffered().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+        }
+        if (rf.exists()) rf.delete()
+        tmp.renameTo(rf)
+    }
+
+    fun preserveCurrentAsRawIfMissing(id: Long) {
+        val rf = rawFile(id)
+        val pf = pageFile(id)
+        if (!rf.exists() && pf.exists()) {
+            runCatching { pf.copyTo(rf, overwrite = true) }
+        }
+    }
+
+    fun loadRawOrFull(id: Long): Bitmap? {
+        val rf = rawFile(id)
+        if (rf.exists()) {
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            val bmp = BitmapFactory.decodeFile(rf.absolutePath, opts)
+            if (bmp != null) return bmp
+        }
+        return loadFull(id)
+    }
+
+    fun rotateRawIfPresent(id: Long, degrees: Int = 90) {
+        val rf = rawFile(id)
+        if (!rf.exists()) return
+        val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val bmp = BitmapFactory.decodeFile(rf.absolutePath, opts) ?: return
+        val rotated = BitmapUtil.rotate(bmp, degrees)
+        if (rotated !== bmp) bmp.recycle()
+        saveRawBitmap(id, rotated)
+        rotated.recycle()
+    }
+
+    fun deleteRaw(id: Long) {
+        runCatching { rawFile(id).delete() }
+    }
 
     fun savePageBitmap(id: Long, bitmap: Bitmap): Pair<Int, Int> {
         val f = pageFile(id)
@@ -167,6 +213,7 @@ class PageStore(context: Context) {
         fullCache.remove(id)
         thumbCache.remove(id)
         runCatching { pageFile(id).delete() }
+        runCatching { rawFile(id).delete() }
         runCatching { thumbFile(id).delete() }
     }
 

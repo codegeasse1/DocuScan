@@ -76,8 +76,15 @@ private class EdgeDrag(
 )
 
 @Composable
-fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit) {
+fun CropOverlay(
+    bitmap: Bitmap,
+    initialNormQuad: List<Float>? = null,
+    onApply: (Bitmap, List<Float>, Int) -> Unit,
+    onCancel: () -> Unit
+) {
     var rotBitmap by remember { mutableStateOf(bitmap) }
+    var netRotDegrees by remember { mutableIntStateOf(0) }
+    var skipInitialDetect by remember { mutableStateOf(initialNormQuad?.size == 8) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     val fit = remember(boxSize, rotBitmap) {
         if (boxSize.width == 0 || boxSize.height == 0) {
@@ -98,7 +105,15 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
     }
 
     // Normalized corners (0..1) inside the fit rect: TL, TR, BR, BL
-    val norm = remember { mutableStateListOf(0.02f, 0.02f, 0.98f, 0.02f, 0.98f, 0.98f, 0.02f, 0.98f) }
+    val norm = remember {
+        mutableStateListOf<Float>().apply {
+            if (initialNormQuad?.size == 8) {
+                addAll(initialNormQuad)
+            } else {
+                addAll(listOf(0.02f, 0.02f, 0.98f, 0.02f, 0.98f, 0.98f, 0.02f, 0.98f))
+            }
+        }
+    }
     var dragCorner by remember { mutableIntStateOf(-1) }
     // Explicit redraw token so corner placement is reflected immediately in the overlay.
     var cropRevision by remember { mutableIntStateOf(0) }
@@ -176,28 +191,27 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
         setRectAround(cx, cy, w, h)
     }
 
-    suspend fun detectEdges(): Boolean {
+    suspend fun detectEdges(force: Boolean = false): Boolean {
+        val myToken = ++detectToken
         detecting = true
         val pts = withContext(Dispatchers.Default) {
             runCatching { Cleanup.detectCorners(rotBitmap) }.getOrNull()
         }
         detecting = false
-        if (userInteracted) {
+        if (myToken != detectToken) return false
+        if (!force && userInteracted) {
             return false
         }
         if (pts == null || pts.size != 4) {
             hint = "Couldn't detect page edges — drag the corners or pick a size."
             return false
         }
-        // The user may have touched the image while OpenCV was finishing.
-        // Re-check immediately before committing the detected quad.
-        if (userInteracted) {
-            return false
-        }
         for (i in 0..3) {
             norm[i * 2] = (pts[i].x / rotBitmap.width).coerceIn(0f, 1f)
             norm[i * 2 + 1] = (pts[i].y / rotBitmap.height).coerceIn(0f, 1f)
         }
+        for (i in 0..3) snapActive[i] = false
+        snapHighlight = -1
         cropRevision++
         hint = "Auto-detected the page edges — fine-tune if needed."
         return true
@@ -295,7 +309,7 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
             CropAspectRatio.AUTO -> {
                 userInteracted = false
                 aspectRatio = CropAspectRatio.AUTO
-                scope.launch { detectEdges() }
+                scope.launch { detectEdges(force = true) }
             }
             CropAspectRatio.ORIGINAL -> {
                 userInteracted = true
@@ -351,6 +365,8 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
         }
         applyingCrop = true
         val doStraighten = autoStraighten
+        val normSnapshot = norm.toList()
+        val rotDegSnapshot = netRotDegrees
         scope.launch {
             val result = withContext(Dispatchers.Default) {
                 val (outW, outH) = WarpTarget.compute(q.toTypedArray(), mode, ratio, rotBitmap.width, rotBitmap.height)
@@ -364,12 +380,14 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
                 }
             }
             applyingCrop = false
-            onApply(result)
+            onApply(result, normSnapshot, rotDegSnapshot)
         }
     }
 
     fun rotateLeft() {
         userInteracted = false
+        skipInitialDetect = false
+        netRotDegrees = (netRotDegrees + 270) % 360
         rotBitmap = BitmapUtil.rotate(rotBitmap, -90)
         reset()
         cropRevision++
@@ -377,6 +395,8 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
 
     fun rotateRight() {
         userInteracted = false
+        skipInitialDetect = false
+        netRotDegrees = (netRotDegrees + 90) % 360
         rotBitmap = BitmapUtil.rotate(rotBitmap, 90)
         reset()
         cropRevision++
@@ -384,7 +404,11 @@ fun CropOverlay(bitmap: Bitmap, onApply: (Bitmap) -> Unit, onCancel: () -> Unit)
 
     // When the crop screen opens (and after each rotate) try to place the box on the page edges.
     LaunchedEffect(rotBitmap) {
-        detectEdges()
+        if (skipInitialDetect) {
+            skipInitialDetect = false
+        } else {
+            detectEdges(force = false)
+        }
     }
 
     val accent = MaterialTheme.colorScheme.primary

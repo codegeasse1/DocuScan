@@ -148,7 +148,7 @@ fun EditorScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
     fun openCropForCurrentPage() {
         val cur = vm.pages.getOrNull(vm.selectedPage) ?: return
         scope.launch {
-            val full = withContext(Dispatchers.IO) { vm.pageStore.loadFull(cur.id) }
+            val full = withContext(Dispatchers.IO) { vm.pageStore.loadRawOrFull(cur.id) }
             if (full != null) {
                 cropBitmap = full
                 cropMode = true
@@ -283,8 +283,9 @@ fun EditorScreen(vm: DocViewModel, snackbar: SnackbarHostState) {
     if (cropMode && cropBitmap != null) {
         CropOverlay(
             bitmap = cropBitmap!!,
-            onApply = { bmp ->
-                vm.replaceSelected(bmp)
+            initialNormQuad = page.cropQuadNorm,
+            onApply = { bmp, quadNorm, rotDeg ->
+                vm.replaceSelected(bmp, cropQuadNorm = quadNorm, rawRotDegrees = rotDeg)
                 cropMode = false
                 cropBitmap = null
             },

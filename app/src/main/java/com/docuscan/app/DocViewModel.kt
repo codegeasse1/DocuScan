@@ -52,7 +52,8 @@ data class ScannedPage(
     val filterId: String = "original",
     val brightness: Float = 0f,
     val contrast: Float = 1f,
-    val bitmapRevision: Int = 0
+    val bitmapRevision: Int = 0,
+    val cropQuadNorm: List<Float>? = null
 )
 
 class DocViewModel(app: Application) : AndroidViewModel(app) {
@@ -271,9 +272,20 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
                     decoded
                 }
 
+                var autoQuadNorm: List<Float>? = null
+                var rawSavedId: Long? = null
+                val preassignedId = idCounter.incrementAndGet()
+
                 if (autoCrop) {
                     val corners = runCatching { Cleanup.detectCorners(work) }.getOrNull()
                     if (corners != null && corners.size == 4) {
+                        if (!splitSpread && pages.size < 120) {
+                            pageStore.saveRawBitmap(preassignedId, work)
+                            rawSavedId = preassignedId
+                        }
+                        val wF = work.width.toFloat().coerceAtLeast(1f)
+                        val hF = work.height.toFloat().coerceAtLeast(1f)
+                        autoQuadNorm = corners.flatMap { listOf((it.x / wF).coerceIn(0f, 1f), (it.y / hF).coerceIn(0f, 1f)) }
                         val (outW, outH) = WarpTarget.compute(
                             corners.toTypedArray(),
                             WarpTarget.WarpMode.AUTO_PROJECTIVE,
@@ -300,9 +312,9 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
                     val (wR, hR) = pageStore.savePageBitmap(idR, right)
                     results.add(ScannedPage(idR, wR, hR, settings.defaultFilter))
                 } else {
-                    val id = idCounter.incrementAndGet()
+                    val id = rawSavedId ?: preassignedId
                     val (w, h) = pageStore.savePageBitmap(id, work)
-                    results.add(ScannedPage(id, w, h, settings.defaultFilter))
+                    results.add(ScannedPage(id, w, h, settings.defaultFilter, cropQuadNorm = autoQuadNorm))
                 }
                 results
             }
@@ -319,12 +331,23 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun replaceSelected(bmp: Bitmap) {
+    fun replaceSelected(bmp: Bitmap, cropQuadNorm: List<Float>? = null, rawRotDegrees: Int = 0) {
         val i = selectedPage
         if (i !in pages.indices) return
         val old = pages[i]
+        if (cropQuadNorm != null && pages.size < 120) {
+            pageStore.preserveCurrentAsRawIfMissing(old.id)
+            if (rawRotDegrees % 360 != 0) {
+                pageStore.rotateRawIfPresent(old.id, rawRotDegrees)
+            }
+        }
         val (w, h) = pageStore.savePageBitmap(old.id, bmp)
-        pages[i] = old.copy(width = w, height = h, bitmapRevision = old.bitmapRevision + 1)
+        pages[i] = old.copy(
+            width = w,
+            height = h,
+            bitmapRevision = old.bitmapRevision + 1,
+            cropQuadNorm = cropQuadNorm ?: old.cropQuadNorm
+        )
         scheduleSessionSave()
     }
 
@@ -401,11 +424,20 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
         val p = pages[i]
         viewModelScope.launch {
             val rotated = withContext(Dispatchers.Default) {
+                pageStore.rotateRawIfPresent(p.id, 90)
                 val full = pageStore.loadFull(p.id) ?: return@withContext null
                 BitmapUtil.rotate90(full)
             } ?: return@launch
             if (selectedPage == i && pages.getOrNull(i)?.id == p.id) {
-                replaceSelected(rotated)
+                val rotQuad = p.cropQuadNorm?.takeIf { it.size == 8 }?.let { q ->
+                    listOf(
+                        1f - q[7], q[6],
+                        1f - q[1], q[0],
+                        1f - q[3], q[2],
+                        1f - q[5], q[4]
+                    )
+                }
+                replaceSelected(rotated, cropQuadNorm = rotQuad)
             }
         }
     }
@@ -437,6 +469,7 @@ class DocViewModel(app: Application) : AndroidViewModel(app) {
             val pair = withContext(Dispatchers.IO) {
                 val full = pageStore.loadFull(p.id) ?: return@withContext null
                 if (full.width < 16 || full.height < 16) return@withContext null
+                pageStore.deleteRaw(p.id)
                 val (left, right) = BitmapUtil.splitBookSpread(full)
                 val (wL, hL) = pageStore.savePageBitmap(p.id, left)
                 val rightId = idCounter.incrementAndGet()
